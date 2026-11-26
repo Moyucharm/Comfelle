@@ -245,6 +245,81 @@ func TestRuntimeExecuteRetriesTransientWSDialFailure(t *testing.T) {
 	}
 }
 
+func TestPluginSyncSerializesProcesses(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	// 从实际部署代码提取辅助脚本，仅将存储路径映射到临时目录，不执行部署或访问云盘。
+	cmd := exec.CommandContext(ctx, py, "-B", "-c", `
+import ast, fcntl, hashlib, pathlib, select, subprocess, sys, tarfile, tempfile
+
+tree = ast.parse(sys.stdin.read())
+call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+    and isinstance(n.func, ast.Attribute) and n.func.attr == 'write_text'
+    and isinstance(n.func.value, ast.Name) and n.func.value.id == 'SYNC_PLUGINS_SCRIPT')
+script = ast.literal_eval(call.args[0])
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    paths = {
+        '/content/ComfyUI/custom_nodes': root / 'nodes',
+        '/content/drive/MyDrive/Colab/ComfyUI/custom_nodes.tar.gz': root / 'persist/custom_nodes.tar.gz',
+        '/content/.rclone.conf': root / 'rclone.conf',
+        '/content/.rclone_remote': root / 'rclone_remote',
+        '/tmp/.custom_nodes.manifest': root / 'manifest',
+        '/tmp/custom_nodes.tar.gz.tmp': root / 'archive.tmp',
+        '/tmp/.custom_nodes.sync.lock': root / 'sync.lock',
+    }
+    for old, new in paths.items():
+        script = script.replace(old, str(new))
+    script = script.replace('from pathlib import Path',
+        'from pathlib import Path\nos.path.ismount = lambda _: True')
+    lock_call = 'fcntl.flock(lock_file, fcntl.LOCK_EX)'
+    assert lock_call in script, 'sync script must acquire the process lock'
+    script = script.replace(lock_call, 'print("LOCK_READY", flush=True)\n' + lock_call)
+    nodes = root / 'nodes'
+    nodes.mkdir()
+    node = nodes / 'node.py'
+    node.write_text('before lock')
+    children = []
+    try:
+        with open(root / 'sync.lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for args in ([], ['--force'], ['--record-only']):
+                proc = subprocess.Popen([sys.executable, '-B', '-c', script, *args],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                children.append(proc)
+                assert proc.stdout.readline().strip() == 'LOCK_READY'
+                assert not select.select([proc.stdout], [], [], 0.15)[0], 'sync ran while lock was held'
+                assert proc.poll() is None, 'sync must wait, not skip on contention'
+            # 等待锁期间发生的变更必须被锁内的指纹计算与打包捕获。
+            node.write_text('updated while waiting')
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        outputs = []
+        for proc in children:
+            out, err = proc.communicate(timeout=10)
+            assert proc.returncode == 0, (out, err)
+            outputs.append(out)
+        assert '[SYNC] ok' in outputs[1], 'forced sync must upload after waiting'
+        with tarfile.open(root / 'persist/custom_nodes.tar.gz') as archive:
+            assert archive.extractfile('./node.py').read() == b'updated while waiting'
+        st = node.stat()
+        expected = hashlib.sha256(f'F:node.py:{st.st_size}:{st.st_mtime_ns}'.encode()).hexdigest()
+        assert (root / 'manifest').read_text().strip() == expected
+    finally:
+        for proc in children:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+`)
+	cmd.Stdin = strings.NewReader(deployScript)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("plugin sync process-lock regression failed: %v\n%s", err, out)
+	}
+}
+
 func TestBuildDeployCodeExcludesGitAndThrottlesRcloneMigration(t *testing.T) {
 	code := BuildDeployCode("pw123", "hf_tok", "civ_tok")
 	for _, want := range []string{
@@ -277,7 +352,8 @@ func TestBuildDeployCodeExcludesGitAndThrottlesRcloneMigration(t *testing.T) {
 			"restart":      RestartComfyCode,
 			"tunnel":       RestartTunnelCode,
 		} {
-			cmd := exec.Command(py, "-c", "import ast, sys; ast.parse(sys.stdin.read())")
+			// compile 同时检查语法与作用域，ast.parse 无法发现非法 nonlocal。
+			cmd := exec.Command(py, "-c", "import sys; compile(sys.stdin.read(), '<embedded>', 'exec')")
 			cmd.Stdin = strings.NewReader(src)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("embedded python %q has syntax error: %v\n%s", name, err, string(out))

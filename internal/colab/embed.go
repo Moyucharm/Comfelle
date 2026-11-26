@@ -63,7 +63,7 @@ else:
             errs.append(exc)
 
     threads = []
-    need_rclone_apt = False
+    need_rclone_apt = threading.Event()
     if shutil.which("fusermount3") is None:
         def _install_fuse3():
             print("[RCLONE] 安装 fuse3...", flush=True)
@@ -72,14 +72,13 @@ else:
         threads.append(threading.Thread(target=_run_bg, args=(_install_fuse3,)))
     if shutil.which("rclone") is None:
         def _install_rclone():
-            nonlocal need_rclone_apt
             print("[RCLONE] 下载安装最新版 rclone...", flush=True)
             r = subprocess.run(
                 ["bash", "-c", "curl -fsSL --retry 2 https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip && unzip -qo /tmp/rclone.zip -d /tmp/rclone_unzip && cp /tmp/rclone_unzip/rclone-*/rclone /usr/local/bin/rclone && chmod 755 /usr/local/bin/rclone && rm -rf /tmp/rclone.zip /tmp/rclone_unzip"],
                 capture_output=True, text=True,
             )
             if r.returncode != 0:
-                need_rclone_apt = True
+                need_rclone_apt.set()
         threads.append(threading.Thread(target=_run_bg, args=(_install_rclone,)))
 
     for t in threads:
@@ -88,7 +87,7 @@ else:
         t.join()
     if errs:
         raise errs[0]
-    if need_rclone_apt and shutil.which("rclone") is None:
+    if need_rclone_apt.is_set() and shutil.which("rclone") is None:
         subprocess.run(["apt-get", "update", "-qq"], check=True)
         subprocess.run(["apt-get", "install", "-y", "-qq", "rclone"], check=True)
 

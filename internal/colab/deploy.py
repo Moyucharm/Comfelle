@@ -412,8 +412,12 @@ def push_archive(label, src_dir, archive_name, excludes):
 def ensure_helper_scripts():
     SYNC_PLUGINS_SCRIPT.write_text(
         '''#!/usr/bin/env python3
-import hashlib, os, shutil, subprocess, sys, time
+import fcntl, hashlib, os, shutil, subprocess, sys, time
 from pathlib import Path
+
+# 所有同步入口共用进程锁，覆盖指纹检查、打包、上传与指纹更新；锁文件不可删除。
+lock_file = open("/tmp/.custom_nodes.sync.lock", "a")
+fcntl.flock(lock_file, fcntl.LOCK_EX)
 
 src = Path("/content/ComfyUI/custom_nodes")
 dst = Path("/content/drive/MyDrive/Colab/ComfyUI/custom_nodes.tar.gz")
