@@ -3,11 +3,14 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
 
+	"comfelle/internal/auth"
 	"comfelle/internal/colab"
 )
 
@@ -137,5 +140,50 @@ async function check(saved) {
 	cmd.Stdin = strings.NewReader(string(payload))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("dock interaction regression failed: %v\n%s", err, out)
+	}
+}
+
+func TestPanelIconServedWithoutAuthAndLinkedInPages(t *testing.T) {
+	hash, err := auth.HashPassword("secret123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	auther, err := auth.New("admin", hash, "test-secret-key-0123456789abcdef", time.Hour, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := auther.RequireAuth(New(auther, nil))
+
+	// 未登录访问 /panel/icon.svg 必须直接返回 200 SVG，使登录页与未开机标签页能正常加载图标
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/panel/icon.svg", nil)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unauthenticated /panel/icon.svg, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "image/svg+xml") {
+		t.Fatalf("unexpected Content-Type %q", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "<svg") {
+		t.Fatalf("expected SVG body, got %q", rec.Body.String())
+	}
+
+	// 未登录访问 /panel 仍必须被鉴权重定向到 /panel/login
+	recPanel := httptest.NewRecorder()
+	reqPanel := httptest.NewRequest(http.MethodGet, "/panel", nil)
+	reqPanel.Header.Set("Accept", "text/html")
+	h.ServeHTTP(recPanel, reqPanel)
+	if recPanel.Code != http.StatusFound || recPanel.Header().Get("Location") != "/panel/login" {
+		t.Fatalf("expected 302 redirect to /panel/login, got %d loc=%q", recPanel.Code, recPanel.Header().Get("Location"))
+	}
+
+	for _, asset := range []string{"assets/login.html", "assets/panel.html"} {
+		raw, err := assetsFS.ReadFile(asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `href="/panel/icon.svg"`) {
+			t.Fatalf("expected %s to link /panel/icon.svg", asset)
+		}
 	}
 }

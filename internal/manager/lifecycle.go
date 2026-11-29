@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net/http"
 	"net/url"
 	"os"
 	"strings"
@@ -261,20 +263,17 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 		if err != nil {
 			nbh = uuid.New()
 		}
-		// 使用独立超时完成单次 Assign，确保若云端已创建实例一定能拿到 Endpoint 完成原子交接或兜底释放。
-		assignCtx, assignCancel := context.WithTimeout(context.Background(), 90*time.Second)
-		assigned, err = m.api.Assign(assignCtx, nbh, gpu, highMem)
-		assignCancel()
+		assigned, err = m.grabInstance(ctx, opID, nbh, gpu, highMem)
 		if err != nil {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				return
+			}
 			if errors.Is(err, context.DeadlineExceeded) {
 				fail("申请 Colab 实例超时：未能及时收到 Colab 的分配结果。请检查网络，并先确认 Colab 中是否已有活跃实例，再重试。", nil)
 			} else {
 				fail("分配 Colab 实例失败", err)
 			}
 			return
-		}
-		if m.isCurrentOp(opID) && ctx.Err() == nil {
-			m.appendLog(fmt.Sprintf("[1/4] 新实例已就绪: %s (%s)", assigned.Endpoint, normalizeAccel(assigned.Accelerator)))
 		}
 	}
 
@@ -384,37 +383,22 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 		return
 	}
 
-	rawURL := extractTunnelURL(depRes.Stdout)
-	if rawURL == "" {
-		fail("部署完成但未捕获到 Cloudflare Tunnel 地址", nil)
-		return
-	}
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		fail("解析 Tunnel 地址失败", err)
-		return
+	var initialURL *url.URL
+	if rawURL := extractTunnelURL(depRes.Stdout); rawURL != "" {
+		if u, parseErr := url.Parse(rawURL); parseErr == nil {
+			initialURL = u
+		}
 	}
 
-	// 第 4 步：带 Basic Auth 探测隧道连通性
+	// 第 4 步：带 Basic Auth 探测隧道连通性；若首条 Quick Tunnel 异常则自动重建 cloudflared 更换新地址多轮重试
 	m.setProgress(96, "验证加密隧道连通性", "探测 ComfyUI 就绪接口")
 	m.appendLog("[4/4] 正在通过自动鉴权验证隧道连通性...")
-	healthy := false
-	for i := 0; i < 15; i++ {
-		if ctx.Err() != nil {
+	parsedURL, err := m.verifyStartupTunnel(ctx, rt, initialURL, pw)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return
 		}
-		if m.probeTunnel(ctx, parsedURL, pw) {
-			healthy = true
-			break
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(2 * time.Second):
-		}
-	}
-	if !healthy {
-		fail("隧道已创建但连续探测 /system_stats 未返回 200，请检查部署日志", nil)
+		fail(err.Error(), nil)
 		return
 	}
 
@@ -441,6 +425,324 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 	m.invalidateCCUCache()
 	m.startKeepalive()
 	m.appendLog("[READY] ComfyUI 实例已就绪！自动反代、上游自动鉴权与保活守护均已生效。")
+}
+
+func (m *Manager) verifyStartupTunnel(ctx context.Context, rt *colab.RuntimeClient, initialURL *url.URL, pw string) (*url.URL, error) {
+	rounds := m.tunnelVerifyRounds
+	if rounds <= 0 {
+		rounds = defaultTunnelVerifyRounds
+	}
+	attempts := m.tunnelProbeAttempts
+	if attempts <= 0 {
+		attempts = defaultTunnelProbeAttempts
+	}
+	interval := m.tunnelProbeInterval
+	if interval <= 0 {
+		interval = defaultTunnelProbeInterval
+	}
+
+	lastReason := "未捕获到 Cloudflare Tunnel 地址"
+	for round := 1; round <= rounds; round++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		curURL := initialURL
+		if round > 1 || curURL == nil {
+			m.setProgress(96, "重建加密隧道重试", fmt.Sprintf("第 %d/%d 轮重建 cloudflared", round, rounds))
+			res, err := rt.Execute(ctx, colab.RestartTunnelCode, colab.ExecuteOptions{
+				IdleTimeout: 95 * time.Second,
+				OnOutput:    m.appendStreamOutput,
+			})
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err != nil {
+				lastReason = "重建隧道失败: " + redactTunnelURL(err.Error())
+				m.appendLog(fmt.Sprintf("[4/4] 第 %d/%d 轮重建 cloudflared 异常: %s", round, rounds, redactTunnelURL(err.Error())))
+				if round < rounds {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(interval):
+					}
+				}
+				continue
+			}
+			newRaw := extractTunnelURL(res.Stdout)
+			parsed, parseErr := url.Parse(newRaw)
+			if newRaw == "" || parseErr != nil {
+				lastReason = "重建隧道未返回有效的 Cloudflare 地址"
+				m.appendLog(fmt.Sprintf("[4/4] 第 %d/%d 轮重建未捕获到有效的 Cloudflare Tunnel 地址", round, rounds))
+				if round < rounds {
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(interval):
+					}
+				}
+				continue
+			}
+			curURL = parsed
+		}
+
+		m.setProgress(96, "验证加密隧道连通性", fmt.Sprintf("第 %d/%d 轮探测 ComfyUI 就绪接口", round, rounds))
+		for i := 0; i < attempts; i++ {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			probeErr := m.probeTunnelDetail(ctx, curURL, pw)
+			if probeErr == nil {
+				if round > 1 {
+					m.appendLog(fmt.Sprintf("[4/4] 第 %d/%d 轮更换隧道后验证连通成功！", round, rounds))
+				}
+				return curURL, nil
+			}
+			lastReason = probeErr.Error()
+			if i < attempts-1 {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(interval):
+				}
+			}
+		}
+
+		m.probe.CloseIdleConnections()
+		if round < rounds {
+			m.appendLog(fmt.Sprintf("[4/4] 第 %d/%d 轮隧道连续探测未通过（最后原因: %s），正在自动重建 cloudflared 更换新隧道重试...", round, rounds, lastReason))
+		}
+	}
+
+	return nil, fmt.Errorf("连续 %d 轮创建/重建隧道探测 /system_stats 均未返回 200（最后原因: %s），请检查本机网络或部署日志", rounds, lastReason)
+}
+
+func (m *Manager) effectiveGrabPolicy() grabPolicy {
+	def := defaultGrabPolicy()
+	p := m.grab
+	if p.maxDuration <= 0 {
+		p.maxDuration = def.maxDuration
+	}
+	if p.attemptTimeout <= 0 {
+		p.attemptTimeout = def.attemptTimeout
+	}
+	if p.slowThreshold <= 0 {
+		p.slowThreshold = def.slowThreshold
+	}
+	if p.queueReentryMin <= 0 {
+		p.queueReentryMin = def.queueReentryMin
+	}
+	if p.queueReentryMax < p.queueReentryMin {
+		p.queueReentryMax = max(p.queueReentryMin, def.queueReentryMax)
+	}
+	if p.burstAttempts <= 0 {
+		p.burstAttempts = def.burstAttempts
+	}
+	if p.burstMin <= 0 {
+		p.burstMin = def.burstMin
+	}
+	if p.burstMax < p.burstMin {
+		p.burstMax = max(p.burstMin, def.burstMax)
+	}
+	if p.cruiseMin <= 0 {
+		p.cruiseMin = def.cruiseMin
+	}
+	if p.cruiseMax < p.cruiseMin {
+		p.cruiseMax = max(p.cruiseMin, def.cruiseMax)
+	}
+	if p.rateLimitMin <= 0 {
+		p.rateLimitMin = def.rateLimitMin
+	}
+	if p.rateLimitMax < p.rateLimitMin {
+		p.rateLimitMax = max(p.rateLimitMin, def.rateLimitMax)
+	}
+	if p.maxTimeouts <= 0 {
+		p.maxTimeouts = def.maxTimeouts
+	}
+	return p
+}
+
+// grabInstance 按实测安全频率持续抢占 Colab VM：
+//   - 云端排队超时返回（耗时 >= slowThreshold，典型 ~30.3s 503）：仅隔 1.5~3s 随机抖动秒重入队列；
+//   - 秒拒返回（耗时 < slowThreshold，典型 412/瞬时 503）：前 6 次 4~6s 冲刺，之后转 8~12s 抖动巡航防反滥用封禁；
+//   - 遇 HTTP 429：优先遵守 Retry-After，否则退避 15~25s 并自动微调后续巡航间距；
+//   - 单次请求使用独立超时完成原子交互，确保抢到瞬间用户点停止也能拿到 Endpoint 兜底释放零孤儿扣费。
+func (m *Manager) grabInstance(ctx context.Context, opID uint64, nbh uuid.UUID, gpu string, highMem bool) (*colab.Assignment, error) {
+	pol := m.effectiveGrabPolicy()
+	started := time.Now()
+	deadline := started.Add(pol.maxDuration)
+
+	var (
+		consecutiveFastRejects int
+		consecutiveTimeouts    int
+		extraCruise            time.Duration
+		warnedActiveVMs        bool
+	)
+
+	for attempt := 1; ; attempt++ {
+		if !m.isCurrentOp(opID) || ctx.Err() != nil {
+			return nil, context.Canceled
+		}
+
+		if attempt == 1 {
+			m.setProgress(12, "分配或抢占 Colab 实例", fmt.Sprintf("正在发起第 1 次 %s 分配请求...", gpu))
+		} else {
+			m.setProgress(14, fmt.Sprintf("正在高频抢占 %s 实例", gpu),
+				fmt.Sprintf("正在执行第 %d 次抢占请求（累计已抢 %s）...", attempt, fmtShortDuration(time.Since(started))))
+		}
+
+		attemptStart := time.Now()
+		assignCtx, assignCancel := context.WithTimeout(context.Background(), pol.attemptTimeout)
+		assigned, err := m.api.Assign(assignCtx, nbh, gpu, highMem)
+		assignCancel()
+		attemptDur := time.Since(attemptStart)
+
+		if err == nil {
+			if m.isCurrentOp(opID) && ctx.Err() == nil {
+				if attempt == 1 {
+					m.appendLog(fmt.Sprintf("[1/4] 一次命中！新实例已就绪: %s (%s，耗时 %.1fs)",
+						assigned.Endpoint, normalizeAccel(assigned.Accelerator), attemptDur.Seconds()))
+				} else {
+					m.appendLog(fmt.Sprintf("[1/4] 抢卡成功！第 %d 次尝试锁定实例: %s (%s，当次 %.1fs / 累计 %s)",
+						attempt, assigned.Endpoint, normalizeAccel(assigned.Accelerator), attemptDur.Seconds(), fmtShortDuration(time.Since(started))))
+				}
+			}
+			return assigned, nil
+		}
+
+		if !m.isCurrentOp(opID) || ctx.Err() != nil {
+			return nil, context.Canceled
+		}
+
+		var apiErr *colab.APIError
+		hasAPIErr := errors.As(err, &apiErr)
+		if hasAPIErr {
+			switch apiErr.StatusCode {
+			case http.StatusUnauthorized, http.StatusBadRequest, http.StatusForbidden, http.StatusNotFound:
+				return nil, err
+			}
+		}
+
+		var (
+			wait        time.Duration
+			reasonLabel string
+			modeLabel   string
+		)
+
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			consecutiveTimeouts++
+			if consecutiveTimeouts >= pol.maxTimeouts {
+				return nil, context.DeadlineExceeded
+			}
+			wait = randDurationBetween(pol.queueReentryMin, pol.queueReentryMax)
+			reasonLabel = fmt.Sprintf("请求超时未收到响应（连续超时 %d/%d）", consecutiveTimeouts, pol.maxTimeouts)
+			modeLabel = "超时快速重试"
+
+		case hasAPIErr && apiErr.StatusCode == http.StatusTooManyRequests:
+			consecutiveTimeouts = 0
+			consecutiveFastRejects++
+			if apiErr.RetryAfter > 0 {
+				base := clampDuration(apiErr.RetryAfter, 3*time.Second, 90*time.Second)
+				wait = base + randDurationBetween(0, 2*time.Second)
+			} else {
+				wait = randDurationBetween(pol.rateLimitMin, pol.rateLimitMax)
+			}
+			extraCruise = min(extraCruise+3*time.Second, 10*time.Second)
+			reasonLabel = "HTTP 429 请求过频"
+			modeLabel = "限流冷却保护"
+
+		default:
+			consecutiveTimeouts = 0
+			switch {
+			case hasAPIErr && apiErr.StatusCode == http.StatusPreconditionFailed:
+				reasonLabel = "HTTP 412 池内暂无空闲卡"
+				if !warnedActiveVMs {
+					warnedActiveVMs = true
+					if ccu := m.getCCUInfoCached(ctx); ccu != nil && ccu.AssignmentsCount > 0 {
+						m.appendLog(fmt.Sprintf("[GRAB] 提示：检测到账号下另有 %d 个活跃 Colab 实例；若未达账号并发上限，将继续高频抢占 %s。",
+							ccu.AssignmentsCount, gpu))
+					}
+				}
+			case hasAPIErr:
+				if attemptDur >= pol.slowThreshold {
+					reasonLabel = fmt.Sprintf("HTTP %d 云端排队未分到卡", apiErr.StatusCode)
+				} else {
+					reasonLabel = fmt.Sprintf("HTTP %d 网关繁忙", apiErr.StatusCode)
+				}
+			default:
+				reasonLabel = "网络波动"
+			}
+
+			if attemptDur >= pol.slowThreshold {
+				consecutiveFastRejects = 0
+				wait = randDurationBetween(pol.queueReentryMin, pol.queueReentryMax)
+				modeLabel = "队列秒重入"
+			} else {
+				consecutiveFastRejects++
+				if consecutiveFastRejects <= pol.burstAttempts {
+					wait = randDurationBetween(pol.burstMin+extraCruise/2, pol.burstMax+extraCruise/2)
+					modeLabel = fmt.Sprintf("前段冲刺 %d/%d", consecutiveFastRejects, pol.burstAttempts)
+				} else {
+					wait = randDurationBetween(pol.cruiseMin+extraCruise, pol.cruiseMax+extraCruise)
+					modeLabel = "防风控巡航"
+				}
+			}
+		}
+
+		totalElapsed := time.Since(started)
+		if time.Now().After(deadline) || time.Now().Add(wait).After(deadline) {
+			m.appendLog(fmt.Sprintf("[GRAB #%d] 暂未抢到 %s：%s（当次 %.1fs / 累计 %s）→ 已达单次最长抢占时限 (%s)，自动停止防风控。",
+				attempt, gpu, reasonLabel, attemptDur.Seconds(), fmtShortDuration(totalElapsed), fmtShortDuration(pol.maxDuration)))
+			return nil, fmt.Errorf("持续抢占 %s 已达 %s 上限（共尝试 %d 次，最后状态: %s），已自动停止以保护账号安全；可稍后再次点击启动继续抢卡",
+				gpu, fmtShortDuration(pol.maxDuration), attempt, reasonLabel)
+		}
+
+		if hasAPIErr && apiErr.StatusCode == http.StatusTooManyRequests {
+			m.appendLog(fmt.Sprintf("[GRAB #%d] 触发限流保护：%s（当次 %.1fs / 累计 %s）→ %s，%.1fs 后发起第 %d 次尝试...",
+				attempt, reasonLabel, attemptDur.Seconds(), fmtShortDuration(totalElapsed), modeLabel, wait.Seconds(), attempt+1))
+		} else {
+			m.appendLog(fmt.Sprintf("[GRAB #%d] 暂未抢到 %s：%s（当次 %.1fs / 累计 %s）→ %s，%.1fs 后发起第 %d 次尝试...",
+				attempt, gpu, reasonLabel, attemptDur.Seconds(), fmtShortDuration(totalElapsed), modeLabel, wait.Seconds(), attempt+1))
+		}
+		m.setProgress(14, fmt.Sprintf("正在高频抢占 %s 实例", gpu),
+			fmt.Sprintf("已试 %d 次（%s）| %s，%.1fs 后第 %d 次出击", attempt, reasonLabel, modeLabel, wait.Seconds(), attempt+1))
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, context.Canceled
+		case <-timer.C:
+		}
+	}
+}
+
+func randDurationBetween(minD, maxD time.Duration) time.Duration {
+	if maxD <= minD {
+		return minD
+	}
+	return minD + rand.N(maxD-minD+1)
+}
+
+func clampDuration(d, minD, maxD time.Duration) time.Duration {
+	if d < minD {
+		return minD
+	}
+	if d > maxD {
+		return maxD
+	}
+	return d
+}
+
+func fmtShortDuration(d time.Duration) string {
+	sec := max(0, int(d.Round(time.Second)/time.Second))
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	m := sec / 60
+	s := sec % 60
+	return fmt.Sprintf("%dm%02ds", m, s)
 }
 
 func (m *Manager) mountRclone(ctx context.Context, rt *colab.RuntimeClient, cfgPath, remote string) error {

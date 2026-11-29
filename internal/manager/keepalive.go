@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -221,19 +222,27 @@ func (m *Manager) runtimeClient(ctx context.Context) (*colab.RuntimeClient, erro
 	return colab.NewRuntimeClient(pURL, pTok, kID, sID), nil
 }
 
-func (m *Manager) probeTunnel(ctx context.Context, target *url.URL, password string) bool {
+func (m *Manager) probeTunnelDetail(ctx context.Context, target *url.URL, password string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(target.String(), "/")+"/system_stats", nil)
 	if err != nil {
-		return false
+		return errors.New(redactTunnelURL(err.Error()))
 	}
 	basic := base64.StdEncoding.EncodeToString([]byte(comfyBasicUser + ":" + password))
 	req.Header.Set("Authorization", "Basic "+basic)
 	resp, err := m.probe.Do(req)
 	if err != nil {
-		return false
+		return errors.New(redactTunnelURL(err.Error()))
 	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func (m *Manager) probeTunnel(ctx context.Context, target *url.URL, password string) bool {
+	return m.probeTunnelDetail(ctx, target, password) == nil
 }
 
 func extractTunnelURL(output string) string {

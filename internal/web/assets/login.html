@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>登录 - Comfelle</title>
+  <link rel="icon" type="image/svg+xml" href="/panel/icon.svg">
   <style>
     :root {
       --bg: #09090b;
@@ -38,11 +39,11 @@
       font-weight: 600;
       letter-spacing: -0.01em;
     }
-    .mark {
-      width: 8px;
-      height: 8px;
-      border-radius: 2px;
-      background: var(--text);
+    .brand-icon {
+      width: 20px;
+      height: 20px;
+      display: block;
+      flex-shrink: 0;
     }
     .field { margin-bottom: 14px; }
     label {
@@ -89,7 +90,7 @@
 </head>
 <body>
   <form class="box" id="login-form">
-    <div class="brand"><span class="mark"></span>Comfelle</div>
+    <div class="brand"><img class="brand-icon" src="/panel/icon.svg" alt="" width="20" height="20">Comfelle</div>
     <div class="field">
       <label for="username">用户名</label>
       <input id="username" name="username" type="text" autocomplete="username" required autofocus>

@@ -33,9 +33,12 @@ const (
 )
 
 const (
-	maxLogLines      = 300
-	tokenRenewMargin = 5 * time.Minute
-	comfyBasicUser   = "comfy"
+	maxLogLines                = 300
+	tokenRenewMargin           = 5 * time.Minute
+	comfyBasicUser             = "comfy"
+	defaultTunnelVerifyRounds  = 4
+	defaultTunnelProbeAttempts = 20
+	defaultTunnelProbeInterval = 2 * time.Second
 )
 
 var (
@@ -75,12 +78,51 @@ type StatusSnapshot struct {
 	HasActiveVM        bool       `json:"has_active_vm"`
 }
 
+type grabPolicy struct {
+	maxDuration     time.Duration
+	attemptTimeout  time.Duration
+	slowThreshold   time.Duration
+	queueReentryMin time.Duration
+	queueReentryMax time.Duration
+	burstAttempts   int
+	burstMin        time.Duration
+	burstMax        time.Duration
+	cruiseMin       time.Duration
+	cruiseMax       time.Duration
+	rateLimitMin    time.Duration
+	rateLimitMax    time.Duration
+	maxTimeouts     int
+}
+
+func defaultGrabPolicy() grabPolicy {
+	return grabPolicy{
+		maxDuration:     15 * time.Minute,
+		attemptTimeout:  45 * time.Second,
+		slowThreshold:   10 * time.Second,
+		queueReentryMin: 1500 * time.Millisecond,
+		queueReentryMax: 3000 * time.Millisecond,
+		burstAttempts:   6,
+		burstMin:        4 * time.Second,
+		burstMax:        6 * time.Second,
+		cruiseMin:       8 * time.Second,
+		cruiseMax:       12 * time.Second,
+		rateLimitMin:    15 * time.Second,
+		rateLimitMax:    25 * time.Second,
+		maxTimeouts:     3,
+	}
+}
+
 // Manager 负责单实例状态机、热复用认领、保活自愈、停机同步插件与实时日志广播。
 type Manager struct {
 	cfg   *config.Config
 	api   ColabAPI
 	store *StateStore
 	probe *http.Client
+
+	grab                grabPolicy
+	tunnelVerifyRounds  int
+	tunnelProbeAttempts int
+	tunnelProbeInterval time.Duration
 
 	mu                 sync.RWMutex
 	state              State
@@ -120,13 +162,17 @@ type Manager struct {
 // New 创建实例管理器。
 func New(cfg *config.Config, api ColabAPI, store *StateStore) *Manager {
 	return &Manager{
-		cfg:         cfg,
-		api:         api,
-		store:       store,
-		probe:       &http.Client{Timeout: 12 * time.Second},
-		state:       StateStopped,
-		gpu:         cfg.Colab.DefaultGPU,
-		subscribers: make(map[chan string]struct{}),
+		cfg:                 cfg,
+		api:                 api,
+		store:               store,
+		probe:               &http.Client{Timeout: 12 * time.Second},
+		grab:                defaultGrabPolicy(),
+		tunnelVerifyRounds:  defaultTunnelVerifyRounds,
+		tunnelProbeAttempts: defaultTunnelProbeAttempts,
+		tunnelProbeInterval: defaultTunnelProbeInterval,
+		state:               StateStopped,
+		gpu:                 cfg.Colab.DefaultGPU,
+		subscribers:         make(map[chan string]struct{}),
 	}
 }
 
@@ -427,13 +473,17 @@ func (m *Manager) invalidateCCUCache() {
 	m.usageMu.Unlock()
 }
 
+func redactTunnelURL(s string) string {
+	return tunnelURLRe.ReplaceAllString(s, "https://<hidden-tunnel>.trycloudflare.com")
+}
+
 func (m *Manager) appendStreamOutput(chunk string) {
 	for _, line := range strings.Split(strings.ReplaceAll(chunk, "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		safe := tunnelURLRe.ReplaceAllString(line, "https://<hidden-tunnel>.trycloudflare.com")
+		safe := redactTunnelURL(line)
 		if sm := stageEventRe.FindStringSubmatch(safe); len(sm) == 3 {
 			pct, _ := strconv.Atoi(sm[1])
 			m.setProgress(pct, sm[2], sm[2])

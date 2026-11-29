@@ -136,7 +136,7 @@ func buildReverseProxy(transport http.RoundTripper) *httputil.ReverseProxy {
 			if strings.Contains(strings.ToLower(req.Header.Get("Accept")), "text/html") {
 				rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 				rw.WriteHeader(http.StatusBadGateway)
-				_, _ = rw.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ComfyUI 暂不可达</title><style>body{background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px;max-width:420px;text-align:center}a{display:inline-block;margin-top:16px;padding:10px 18px;background:#3b82f6;color:#fff;text-decoration:none;border-radius:8px}</style></head><body><div class="card"><h2>ComfyUI 上游隧道暂时无响应</h2><p>可能正在重启或隧道正在自愈，请稍候刷新，或返回控制台查看实时日志。</p><a href="/panel">前往控制台</a></div></body></html>`))
+				_, _ = rw.Write([]byte(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ComfyUI 暂不可达</title><link rel="icon" type="image/svg+xml" href="/panel/icon.svg"><style>body{background:#0f172a;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:28px;max-width:420px;text-align:center}a{display:inline-block;margin-top:16px;padding:10px 18px;background:#3b82f6;color:#fff;text-decoration:none;border-radius:8px}</style></head><body><div class="card"><h2>ComfyUI 上游隧道暂时无响应</h2><p>可能正在重启或隧道正在自愈，请稍候刷新，或返回控制台查看实时日志。</p><a href="/panel">前往控制台</a></div></body></html>`))
 				return
 			}
 			http.Error(rw, "Bad Gateway: upstream ComfyUI unreachable", http.StatusBadGateway)
@@ -151,6 +151,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !target.Ready || target.URL == nil {
 		if isWS || strings.HasPrefix(r.URL.Path, "/api/") {
 			http.Error(w, "Colab instance is not running", http.StatusServiceUnavailable)
+			return
+		}
+		if r.URL.Path == "/favicon.ico" {
+			http.Redirect(w, r, "/panel/icon.svg", http.StatusFound)
 			return
 		}
 		http.Redirect(w, r, "/panel", http.StatusFound)

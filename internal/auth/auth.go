@@ -175,7 +175,7 @@ func (a *Authenticator) VerifyRequest(r *http.Request) bool {
 // RequireAuth 全局鉴权中间件：未登录时页面请求跳转 /panel/login，API/WebSocket 直接返回 401。
 func (a *Authenticator) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/panel/login" {
+		if r.URL.Path == "/panel/login" || r.URL.Path == "/panel/icon.svg" {
 			next.ServeHTTP(w, r)
 			return
 		}

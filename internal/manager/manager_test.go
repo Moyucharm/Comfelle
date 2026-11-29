@@ -2,7 +2,10 @@ package manager
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 
 	"comfelle/internal/colab"
 	"comfelle/internal/config"
@@ -95,6 +99,8 @@ func TestStartTimeoutShowsActionableMessage(t *testing.T) {
 		},
 	}
 	mgr := New(cfg, api, store)
+	mgr.grab.queueReentryMin = 5 * time.Millisecond
+	mgr.grab.queueReentryMax = 10 * time.Millisecond
 	mgr.state = StateStarting
 	mgr.runStartFlow(context.Background(), 0, "L4", false)
 
@@ -594,4 +600,426 @@ func TestReconcileYieldsToConcurrentUserStop(t *testing.T) {
 	}
 	snap := mgr.Status(context.Background())
 	t.Fatalf("expected StateStopped with HasActiveVM=false, got state=%s hasActive=%v", snap.State, snap.HasActiveVM)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newFakeRuntimeServer(t *testing.T, onExec func(code string) string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && (r.URL.Path == "/api/kernels" || r.URL.Path == "/api/kernels/kern-1"):
+			if r.URL.Path == "/api/kernels" {
+				_, _ = w.Write([]byte(`[{"id":"kern-1"}]`))
+			} else {
+				_, _ = w.Write([]byte(`{"id":"kern-1"}`))
+			}
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/kernels/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/api/kernels/kern-1/channels":
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			var req struct {
+				Header  map[string]any `json:"header"`
+				Content map[string]any `json:"content"`
+			}
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			code, _ := req.Content["code"].(string)
+			out := onExec(code)
+			parent := map[string]any{"msg_id": req.Header["msg_id"]}
+			_ = conn.WriteJSON(map[string]any{
+				"header":        map[string]any{"msg_id": "s1", "msg_type": "stream"},
+				"parent_header": parent,
+				"content":       map[string]any{"name": "stdout", "text": out},
+			})
+			_ = conn.WriteJSON(map[string]any{
+				"header":        map[string]any{"msg_id": "s2", "msg_type": "status"},
+				"parent_header": parent,
+				"content":       map[string]any{"execution_state": "idle"},
+			})
+			_ = conn.WriteJSON(map[string]any{
+				"header":        map[string]any{"msg_id": "s3", "msg_type": "execute_reply"},
+				"parent_header": parent,
+				"content":       map[string]any{"status": "ok"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+func TestStartupTunnelRebuildsOnDeadInitialTunnelWithoutUnassigningVM(t *testing.T) {
+	cfg := config.Default()
+	cfg.Colab.StateFile = filepath.Join(t.TempDir(), "state.json")
+	cfg.Colab.KeepaliveIntervalSec = 3600
+	store, err := OpenStateStore(cfg.Colab.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var restartCalls int
+	var mu sync.Mutex
+	rtSrv := newFakeRuntimeServer(t, func(code string) string {
+		switch {
+		case code == colab.CheckDriveMountCode:
+			return "DRIVE_IS_MOUNTED\n"
+		case code == colab.RestartTunnelCode:
+			mu.Lock()
+			restartCalls++
+			mu.Unlock()
+			return "[READY_URL] https://healthy-second-edge.trycloudflare.com\n"
+		default:
+			return "[READY_URL] https://dead-first-edge.trycloudflare.com\n"
+		}
+	})
+	defer rtSrv.Close()
+
+	api := &fakeColabAPI{
+		unassignCh: make(chan string, 2),
+		assignFn: func(context.Context, uuid.UUID, string, bool) (*colab.Assignment, error) {
+			return &colab.Assignment{
+				Accelerator: "L4",
+				Endpoint:    "gpu-l4-precious-ep",
+				RuntimeProxyInfo: colab.RuntimeProxyInfo{
+					URL:                   rtSrv.URL,
+					Token:                 "proxy-tok",
+					TokenExpiresInSeconds: 3600,
+				},
+			}, nil
+		},
+	}
+
+	mgr := New(cfg, api, store)
+	defer mgr.Shutdown()
+	mgr.tunnelVerifyRounds = 4
+	mgr.tunnelProbeAttempts = 3
+	mgr.tunnelProbeInterval = 5 * time.Millisecond
+	mgr.probe = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			status := http.StatusBadGateway
+			if req.URL.Host == "healthy-second-edge.trycloudflare.com" && strings.HasPrefix(req.Header.Get("Authorization"), "Basic ") {
+				status = http.StatusOK
+			} else if req.URL.Host == "dead-first-edge.trycloudflare.com" {
+				status = 530
+			}
+			return &http.Response{
+				StatusCode: status,
+				Body:       io.NopCloser(strings.NewReader("probe")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	if err := mgr.Start("L4", false); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := mgr.Status(context.Background())
+		if snap.State == StateRunning {
+			break
+		}
+		if snap.State == StateError {
+			t.Fatalf("expected startup to recover via tunnel rebuild, got ERROR: %s", snap.ErrorMessage)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	snap := mgr.Status(context.Background())
+	if snap.State != StateRunning || !snap.TunnelHealthy {
+		t.Fatalf("expected RUNNING with healthy tunnel, got state=%s healthy=%v err=%q", snap.State, snap.TunnelHealthy, snap.ErrorMessage)
+	}
+	target := mgr.ProxyTarget()
+	if !target.Ready || target.URL.Host != "healthy-second-edge.trycloudflare.com" {
+		t.Fatalf("expected proxy target switched to second tunnel, got ready=%v url=%v", target.Ready, target.URL)
+	}
+
+	mu.Lock()
+	gotRestarts := restartCalls
+	mu.Unlock()
+	if gotRestarts != 1 {
+		t.Fatalf("expected exactly 1 tunnel rebuild, got %d", gotRestarts)
+	}
+
+	api.mu.Lock()
+	unassigned := append([]string(nil), api.unassignedEP...)
+	api.mu.Unlock()
+	if len(unassigned) != 0 {
+		t.Fatalf("precious L4 VM must NOT be unassigned on recoverable tunnel glitch, unassigned=%v", unassigned)
+	}
+
+	logs, _, unsub := mgr.SubscribeLogs()
+	unsub()
+	joinedLogs := strings.Join(logs, "\n")
+	if strings.Contains(joinedLogs, "dead-first-edge") || strings.Contains(joinedLogs, "healthy-second-edge") {
+		t.Fatalf("secret tunnel subdomain leaked into logs:\n%s", joinedLogs)
+	}
+}
+
+func TestStartupTunnelAutoUnassignsOnlyAfterAllRebuildRoundsExhausted(t *testing.T) {
+	cfg := config.Default()
+	cfg.Colab.StateFile = filepath.Join(t.TempDir(), "state.json")
+	store, err := OpenStateStore(cfg.Colab.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var restartCalls int
+	var mu sync.Mutex
+	rtSrv := newFakeRuntimeServer(t, func(code string) string {
+		switch {
+		case code == colab.CheckDriveMountCode:
+			return "DRIVE_IS_MOUNTED\n"
+		case code == colab.RestartTunnelCode:
+			mu.Lock()
+			restartCalls++
+			n := restartCalls
+			mu.Unlock()
+			return fmt.Sprintf("[READY_URL] https://broken-rebuild-%d.trycloudflare.com\n", n)
+		default:
+			return "[READY_URL] https://broken-initial.trycloudflare.com\n"
+		}
+	})
+	defer rtSrv.Close()
+
+	api := &fakeColabAPI{
+		unassignCh: make(chan string, 2),
+		assignFn: func(context.Context, uuid.UUID, string, bool) (*colab.Assignment, error) {
+			return &colab.Assignment{
+				Accelerator: "L4",
+				Endpoint:    "gpu-l4-exhausted-ep",
+				RuntimeProxyInfo: colab.RuntimeProxyInfo{
+					URL:                   rtSrv.URL,
+					Token:                 "proxy-tok",
+					TokenExpiresInSeconds: 3600,
+				},
+			}, nil
+		},
+	}
+
+	mgr := New(cfg, api, store)
+	defer mgr.Shutdown()
+	mgr.tunnelVerifyRounds = 4
+	mgr.tunnelProbeAttempts = 2
+	mgr.tunnelProbeInterval = 5 * time.Millisecond
+	mgr.probe = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusBadGateway,
+				Body:       io.NopCloser(strings.NewReader("bad gateway")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	if err := mgr.Start("L4", false); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	select {
+	case ep := <-api.unassignCh:
+		if ep != "gpu-l4-exhausted-ep" {
+			t.Fatalf("expected gpu-l4-exhausted-ep unassigned, got %q", ep)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for auto-unassign after exhausting all tunnel rebuild rounds")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := mgr.Status(context.Background())
+		if snap.State == StateError && !snap.HasActiveVM {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	mu.Lock()
+	gotRestarts := restartCalls
+	mu.Unlock()
+	if gotRestarts != 3 {
+		t.Fatalf("expected 3 tunnel rebuilds across 4 rounds before unassigning, got %d", gotRestarts)
+	}
+
+	snap := mgr.Status(context.Background())
+	if snap.State != StateError || snap.HasActiveVM {
+		t.Fatalf("expected StateError with HasActiveVM=false, got state=%s hasActive=%v", snap.State, snap.HasActiveVM)
+	}
+	for _, want := range []string{"连续 4 轮", "HTTP 502"} {
+		if !strings.Contains(snap.ErrorMessage, want) {
+			t.Fatalf("expected %q in error message %q", want, snap.ErrorMessage)
+		}
+	}
+	if strings.Contains(snap.ErrorMessage, "broken-") {
+		t.Fatalf("secret tunnel subdomain leaked into error message: %q", snap.ErrorMessage)
+	}
+}
+
+func TestGrabInstanceAdaptiveModesDetailedLogsAndUserStop(t *testing.T) {
+	cfg := config.Default()
+	cfg.Colab.StateFile = filepath.Join(t.TempDir(), "state.json")
+	cfg.Colab.KeepaliveIntervalSec = 3600
+	store, err := OpenStateStore(cfg.Colab.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rtSrv := newFakeRuntimeServer(t, func(code string) string {
+		if code == colab.CheckDriveMountCode {
+			return "DRIVE_IS_MOUNTED\n"
+		}
+		return "[READY_URL] https://grab-won.trycloudflare.com\n"
+	})
+	defer rtSrv.Close()
+
+	var attempt int
+	var mu sync.Mutex
+	api := &fakeColabAPI{
+		listed:     []colab.Assignment{{Accelerator: "T4", Endpoint: "other-notebook"}},
+		unassignCh: make(chan string, 2),
+		assignFn: func(context.Context, uuid.UUID, string, bool) (*colab.Assignment, error) {
+			mu.Lock()
+			attempt++
+			n := attempt
+			mu.Unlock()
+			switch n {
+			case 1:
+				return nil, &colab.APIError{StatusCode: http.StatusPreconditionFailed, Method: "POST", Endpoint: "/tun/m/assign"}
+			case 2:
+				return nil, &colab.APIError{StatusCode: http.StatusPreconditionFailed, Method: "POST", Endpoint: "/tun/m/assign"}
+			case 3:
+				return nil, &colab.APIError{StatusCode: http.StatusTooManyRequests, Method: "POST", Endpoint: "/tun/m/assign"}
+			case 4:
+				time.Sleep(25 * time.Millisecond) // 超过 slowThreshold (15ms)，模拟云端排队返回 503
+				return nil, &colab.APIError{StatusCode: http.StatusServiceUnavailable, Method: "POST", Endpoint: "/tun/m/assign"}
+			default:
+				return &colab.Assignment{
+					Accelerator: "L4",
+					Endpoint:    "gpu-l4-grab-winner",
+					RuntimeProxyInfo: colab.RuntimeProxyInfo{
+						URL:                   rtSrv.URL,
+						Token:                 "proxy-tok",
+						TokenExpiresInSeconds: 3600,
+					},
+				}, nil
+			}
+		},
+	}
+
+	mgr := New(cfg, api, store)
+	defer mgr.Shutdown()
+	mgr.grab = grabPolicy{
+		maxDuration:     5 * time.Second,
+		attemptTimeout:  2 * time.Second,
+		slowThreshold:   15 * time.Millisecond,
+		queueReentryMin: 5 * time.Millisecond,
+		queueReentryMax: 8 * time.Millisecond,
+		burstAttempts:   1,
+		burstMin:        5 * time.Millisecond,
+		burstMax:        8 * time.Millisecond,
+		cruiseMin:       8 * time.Millisecond,
+		cruiseMax:       12 * time.Millisecond,
+		rateLimitMin:    10 * time.Millisecond,
+		rateLimitMax:    15 * time.Millisecond,
+		maxTimeouts:     3,
+	}
+	mgr.probe = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	if err := mgr.Start("L4", false); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := mgr.Status(context.Background())
+		if snap.State == StateRunning {
+			break
+		}
+		if snap.State == StateError {
+			t.Fatalf("unexpected ERROR during grab test: %s", snap.ErrorMessage)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if snap := mgr.Status(context.Background()); snap.State != StateRunning {
+		t.Fatalf("expected StateRunning after 5th attempt won GPU, got %s", snap.State)
+	}
+
+	logs, _, unsub := mgr.SubscribeLogs()
+	unsub()
+	joined := strings.Join(logs, "\n")
+	for _, want := range []string{
+		"[GRAB #1]",
+		"前段冲刺 1/1",
+		"[GRAB #2]",
+		"防风控巡航",
+		"[GRAB #3] 触发限流保护：HTTP 429",
+		"限流冷却保护",
+		"[GRAB #4]",
+		"HTTP 503 云端排队未分到卡",
+		"队列秒重入",
+		"[1/4] 抢卡成功！第 5 次尝试锁定实例: gpu-l4-grab-winner",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected grab log %q in:\n%s", want, joined)
+		}
+	}
+
+	// 再验证持续 412 等待期间点击「停止抢机」(Stop(true)) 可毫秒级立即中止回 STOPPED
+	if err := mgr.Stop(true); err != nil {
+		t.Fatalf("Stop running VM failed: %v", err)
+	}
+	for time.Now().Before(time.Now().Add(2 * time.Second)) {
+		if mgr.Status(context.Background()).State == StateStopped {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	first412 := make(chan struct{})
+	var once sync.Once
+	api.assignFn = func(context.Context, uuid.UUID, string, bool) (*colab.Assignment, error) {
+		once.Do(func() { close(first412) })
+		return nil, &colab.APIError{StatusCode: http.StatusPreconditionFailed, Method: "POST", Endpoint: "/tun/m/assign"}
+	}
+	mgr.grab.burstMin = 5 * time.Second
+	mgr.grab.burstMax = 6 * time.Second
+
+	if err := mgr.Start("L4", false); err != nil {
+		t.Fatalf("second Start failed: %v", err)
+	}
+	<-first412
+	time.Sleep(20 * time.Millisecond)
+
+	if err := mgr.Stop(true); err != nil {
+		t.Fatalf("Stop during grab wait failed: %v", err)
+	}
+	stopDeadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(stopDeadline) {
+		snap := mgr.Status(context.Background())
+		if snap.State == StateStopped && !snap.HasActiveVM {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected immediate STOPPED on user cancel during grab sleep, got %s", mgr.Status(context.Background()).State)
 }

@@ -12,7 +12,7 @@ import (
 	"comfelle/internal/manager"
 )
 
-//go:embed assets/login.html assets/panel.html assets/dock.js
+//go:embed assets/login.html assets/panel.html assets/dock.js assets/icon.svg
 var assetsFS embed.FS
 
 // Handler 负责 /panel/* 登录、控制面板页面、API 与 SSE 日志流。
@@ -35,6 +35,7 @@ func New(a *auth.Authenticator, m *manager.Manager) *Handler {
 	h.mux.HandleFunc("GET /panel", h.handlePanelPage)
 	h.mux.HandleFunc("GET /panel/{$}", h.handlePanelPage)
 	h.mux.HandleFunc("GET /panel/dock.js", h.handleDockJS)
+	h.mux.HandleFunc("GET /panel/icon.svg", h.handleIconSVG)
 
 	h.mux.HandleFunc("GET /panel/api/status", h.handleStatus)
 	h.mux.HandleFunc("GET /panel/api/logs", h.handleLogsSSE)
@@ -111,6 +112,13 @@ func (h *Handler) handleDockJS(w http.ResponseWriter, r *http.Request) {
 	data, _ := assetsFS.ReadFile("assets/dock.js")
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = w.Write(data)
+}
+
+func (h *Handler) handleIconSVG(w http.ResponseWriter, r *http.Request) {
+	data, _ := assetsFS.ReadFile("assets/icon.svg")
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(data)
 }
 

@@ -525,20 +525,31 @@ with open(cf_log, "ab", buffering=0) as log_f:
         stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
     )
 pattern = re.compile(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com")
+reg_pattern = re.compile(r"registered tunnel connection|connection .* registered", re.IGNORECASE)
 deadline = time.time() + 90
+found_url = ""
+url_seen_at = 0.0
 while time.time() < deadline:
     if proc.poll() is not None:
         out = cf_log.read_text(errors="replace")[-1500:] if cf_log.exists() else ""
         print(f"[TUNNEL] cloudflared exited early (code {{proc.returncode}}):\\n{{out}}", file=sys.stderr, flush=True)
         sys.exit(1)
     if cf_log.exists():
-        m = pattern.search(cf_log.read_text(errors="replace"))
-        if m:
-            url = m.group(0)
-            Path({str(URL_FILE)!r}).write_text(url + "\\n", encoding="utf-8")
-            print(f"[READY_URL] {{url}}", flush=True)
+        log_text = cf_log.read_text(errors="replace")
+        if not found_url:
+            m = pattern.search(log_text)
+            if m:
+                found_url = m.group(0)
+                url_seen_at = time.time()
+        if found_url and (reg_pattern.search(log_text) or time.time() - url_seen_at >= 15):
+            Path({str(URL_FILE)!r}).write_text(found_url + "\\n", encoding="utf-8")
+            print(f"[READY_URL] {{found_url}}", flush=True)
             sys.exit(0)
     time.sleep(1)
+if found_url and proc.poll() is None:
+    Path({str(URL_FILE)!r}).write_text(found_url + "\\n", encoding="utf-8")
+    print(f"[READY_URL] {{found_url}}", flush=True)
+    sys.exit(0)
 print("[TUNNEL] Timeout waiting for Cloudflare Quick Tunnel URL", file=sys.stderr, flush=True)
 sys.exit(1)
 ''',
@@ -926,14 +937,21 @@ http {{
     print('[NGINX] started on 127.0.0.1:' + str(PROXY_PORT), flush=True)
 
 
-def start_cloudflared():
-    res = subprocess.run([sys.executable, str(START_TUNNEL_SCRIPT)], capture_output=True, text=True)
-    if res.stdout:
-        print(res.stdout, end='', flush=True)
-    if res.stderr:
-        print(res.stderr, end='', file=sys.stderr, flush=True)
-    if res.returncode != 0:
-        raise RuntimeError(f'start_tunnel.py failed (exit {res.returncode}): {(res.stderr or res.stdout)[-1200:]}')
+def start_cloudflared(max_attempts=3):
+    last_err = ''
+    for attempt in range(1, max_attempts + 1):
+        res = subprocess.run([sys.executable, str(START_TUNNEL_SCRIPT)], capture_output=True, text=True)
+        if res.stdout:
+            print(res.stdout, end='', flush=True)
+        if res.stderr:
+            print(res.stderr, end='', file=sys.stderr, flush=True)
+        if res.returncode == 0:
+            return
+        last_err = (res.stderr or res.stdout)[-1200:]
+        if attempt < max_attempts:
+            print(f'[TUNNEL] 第 {attempt}/{max_attempts} 次拉起 cloudflared 失败，3s 后自动重试...', flush=True)
+            time.sleep(3)
+    raise RuntimeError(f'start_tunnel.py failed after {max_attempts} attempts: {last_err}')
 
 
 def start_comfy():

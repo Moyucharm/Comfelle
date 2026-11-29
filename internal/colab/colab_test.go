@@ -333,6 +333,8 @@ func TestBuildDeployCodeExcludesGitAndThrottlesRcloneMigration(t *testing.T) {
 		`/tmp/.custom_nodes.manifest`,
 		`/content/start_comfy.py`,
 		`/content/.comfy_env.json`,
+		`registered tunnel connection`,
+		`start_tunnel.py failed after`,
 	} {
 		if !strings.Contains(code, want) {
 			t.Fatalf("expected deploy.py to contain %s", want)
@@ -359,5 +361,129 @@ func TestBuildDeployCodeExcludesGitAndThrottlesRcloneMigration(t *testing.T) {
 				t.Fatalf("embedded python %q has syntax error: %v\n%s", name, err, string(out))
 			}
 		}
+
+		// 验证 START_TUNNEL_SCRIPT 生成的独立脚本本身也具备合法语法。
+		verifyTunnelCmd := exec.Command(py, "-c", `
+import ast, sys
+tree = ast.parse(sys.stdin.read())
+call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+    and isinstance(n.func, ast.Attribute) and n.func.attr == 'write_text'
+    and isinstance(n.func.value, ast.Name) and n.func.value.id == 'START_TUNNEL_SCRIPT')
+# START_TUNNEL_SCRIPT 使用 JoinedStr (f-string)，将 FormattedValue 替换为常量字符串后编译校验语法
+class DummyFmt(ast.NodeTransformer):
+    def visit_JoinedStr(self, node):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                parts.append(str(v.value))
+            else:
+                parts.append("'/tmp/dummy'")
+        return ast.Constant(value="".join(parts))
+fixed = DummyFmt().visit(call.args[0])
+compile(fixed.value, '<start_tunnel.py>', 'exec')
+`)
+		verifyTunnelCmd.Stdin = strings.NewReader(deployScript)
+		if out, err := verifyTunnelCmd.CombinedOutput(); err != nil {
+			t.Fatalf("START_TUNNEL_SCRIPT generated python has syntax error: %v\n%s", err, string(out))
+		}
+	}
+}
+
+func TestAssignReusesCachedXSRFTokenOn412AndReconcilesOn503(t *testing.T) {
+	var getCalls, postCalls int
+	var lastPostTok string
+	step := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/tun/m/assign" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if r.Method == http.MethodGet {
+			getCalls++
+			if getCalls == 3 {
+				// 模拟 503 后对账发现云端其实已成功创建实例
+				_, _ = w.Write([]byte(")]}'\n" + `{"endpoint":"gpu-l4-reconciled","accelerator":"L4","runtimeProxyInfo":{"url":"https://rt.example.com","token":"ptok","tokenExpiresInSeconds":3600}}`))
+				return
+			}
+			tok := "xsrf-1"
+			if getCalls >= 2 {
+				tok = "xsrf-2"
+			}
+			_, _ = w.Write([]byte(")]}'\n" + `{"token":"` + tok + `"}`))
+			return
+		}
+		if r.Method == http.MethodPost {
+			postCalls++
+			step++
+			lastPostTok = r.Header.Get("X-Goog-Colab-Token")
+			switch step {
+			case 1, 2:
+				// 前两次 412：第二次应直接复用 xsrf-1，不额外发 GET
+				w.WriteHeader(http.StatusPreconditionFailed)
+				_, _ = w.Write([]byte(`{"error":"no capacity"}`))
+			case 3:
+				// 第三次模拟缓存令牌过期返 403，应自动 GET 换取 xsrf-2 并重试一次 POST
+				w.WriteHeader(http.StatusForbidden)
+			case 4:
+				// 紧接上面的自动重试：模拟触发 429 并附带 Retry-After
+				w.Header().Set("Retry-After", "17")
+				w.WriteHeader(http.StatusTooManyRequests)
+			case 5:
+				// 第五次模拟云端排队网关 503，但后台已建好机器，触发 GET #3 对账拿回实例
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.Client(), "0")
+	c.SetDomain(srv.URL)
+	nbh := uuid.New()
+
+	// 第 1 次尝试：GET #1 + POST #1 -> 412
+	if _, err := c.Assign(context.Background(), nbh, "L4", false); err == nil {
+		t.Fatal("expected 412 error on attempt 1")
+	}
+	if getCalls != 1 || postCalls != 1 {
+		t.Fatalf("attempt 1 expected get=1 post=1, got get=%d post=%d", getCalls, postCalls)
+	}
+
+	// 第 2 次尝试：直接复用缓存的 xsrf-1，仅发 POST #2（getCalls 保持为 1！）
+	if _, err := c.Assign(context.Background(), nbh, "L4", false); err == nil {
+		t.Fatal("expected 412 error on attempt 2")
+	}
+	if getCalls != 1 || postCalls != 2 || lastPostTok != "xsrf-1" {
+		t.Fatalf("attempt 2 expected cached token reuse (get=1 post=2 tok=xsrf-1), got get=%d post=%d tok=%q", getCalls, postCalls, lastPostTok)
+	}
+
+	// 第 3 次尝试：POST #3 遇 403 -> 自动 GET #2 刷新为 xsrf-2 -> POST #4 返 429 (Retry-After: 17)
+	_, err := c.Assign(context.Background(), nbh, "L4", false)
+	var apiErr *APIError
+	if err == nil || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("expected 429 error after token refresh retry, got %v", err)
+	}
+	if lastPostTok != "xsrf-2" {
+		t.Fatalf("expected refreshed token xsrf-2, got %q", lastPostTok)
+	}
+	if ok := (err != nil); ok {
+		if ae, ok := err.(*APIError); !ok || ae.RetryAfter != 17*time.Second {
+			t.Fatalf("expected RetryAfter=17s on APIError, got %#v", err)
+		} else {
+			_ = apiErr
+		}
+	}
+
+	// 第 4 次尝试：GET #3? 注意上一步 429 已清空缓存 -> 这里先调整：让新 nbh2 验证 503 对账
+	nbh2 := uuid.New()
+	getCalls = 2 // 下一次 GET 将是第 3 次（返回已分配实例）
+	// 先预置缓存令牌使本次直接进 POST #5 (503) -> 触发 reconcile GET #3 拿回实例
+	c.storeAssignToken(nbh2, "xsrf-pre", 1)
+	got, err := c.Assign(context.Background(), nbh2, "L4", false)
+	if err != nil {
+		t.Fatalf("expected 503 reconciliation to recover assigned VM, got err: %v", err)
+	}
+	if got.Endpoint != "gpu-l4-reconciled" {
+		t.Fatalf("unexpected reconciled endpoint: %q", got.Endpoint)
 	}
 }

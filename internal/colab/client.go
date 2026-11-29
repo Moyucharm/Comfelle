@@ -10,7 +10,9 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +22,8 @@ const (
 	defaultColabDomain = "https://colab.research.google.com"
 	xssiPrefix         = ")]}'\n"
 	colabClientAgent   = "colab-cli"
+	assignTokenMaxAge  = 75 * time.Second
+	assignTokenMaxUses = 12
 )
 
 // RuntimeProxyInfo 描述单个 Colab VM 的 Jupyter 代理地址与短期访问令牌。
@@ -58,6 +62,7 @@ type APIError struct {
 	Method     string
 	Endpoint   string
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *APIError) Error() string {
@@ -93,11 +98,21 @@ func summarizeErrorBody(status int, body string) string {
 	return s
 }
 
+type cachedAssignToken struct {
+	nbh       uuid.UUID
+	token     string
+	fetchedAt time.Time
+	uses      int
+}
+
 // Client 封装 Google Colab 会话分配、释放、计费查询与 Drive 凭据传播协议。
 type Client struct {
 	domain     string
 	authUser   string
 	httpClient *http.Client
+
+	assignMu     sync.Mutex
+	cachedAssign cachedAssignToken
 }
 
 // NewClient 创建 Colab API 客户端。
@@ -157,82 +172,171 @@ func (c *Client) GetCCUInfo(ctx context.Context) (*CCUInfo, error) {
 	return &info, nil
 }
 
-// Assign 使用稳定的 notebookHash 申请（或复用同一 notebookHash 下已存在的）Colab VM。
+// Assign 执行单次 Colab VM 申请（或认领同一 notebookHash 下已分配的实例）：
+//   - 在有效期内复用上次 GET /tun/m/assign 返回的 XSRF 令牌，使连续抢卡仅需单次 POST（同等请求配额下效率翻倍）；
+//   - 若 POST 遇到 502/503/504，立即执行一次 GET 对账以防网关超时前云端实际已创建实例，并顺带刷新下次所需的 XSRF 令牌；
+//   - 持续抢卡的节奏与重试编排由上层 Manager 统一控制。
 func (c *Client) Assign(ctx context.Context, notebookHash uuid.UUID, gpu string, highMem bool) (*Assignment, error) {
 	params := buildAssignParams(notebookHash, gpu, highMem)
 
-	getBody, err := c.doRequest(ctx, http.MethodGet, "/tun/m/assign", params, nil, nil)
-	if err != nil {
-		return nil, err
+	tok, usedCached := c.takeCachedAssignToken(notebookHash)
+	if !usedCached {
+		existing, newTok, err := c.getAssignState(ctx, params, gpu)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			c.clearAssignToken(notebookHash)
+			return existing, nil
+		}
+		tok = newTok
+		c.storeAssignToken(notebookHash, tok, 1)
 	}
 
+	assigned, err := c.postAssign(ctx, params, tok, gpu)
+	if err == nil {
+		c.clearAssignToken(notebookHash)
+		return assigned, nil
+	}
+
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		// 若使用的是缓存 XSRF 令牌且遇到 400/403，可能是令牌提前失效：立即刷新一次令牌并重试单次 POST。
+		if usedCached && (apiErr.StatusCode == http.StatusForbidden || apiErr.StatusCode == http.StatusBadRequest) {
+			c.clearAssignToken(notebookHash)
+			existing, freshTok, getErr := c.getAssignState(ctx, params, gpu)
+			if getErr != nil {
+				return nil, getErr
+			}
+			if existing != nil {
+				return existing, nil
+			}
+			c.storeAssignToken(notebookHash, freshTok, 1)
+			assigned, err = c.postAssign(ctx, params, freshTok, gpu)
+			if err == nil {
+				c.clearAssignToken(notebookHash)
+				return assigned, nil
+			}
+			errors.As(err, &apiErr)
+		}
+
+		if apiErr != nil {
+			if apiErr.StatusCode == http.StatusBadRequest && gpu != "" && strings.ToUpper(gpu) != "CPU" {
+				c.clearAssignToken(notebookHash)
+				return nil, fmt.Errorf("Colab 拒绝了加速器 %q (HTTP 400)：账号可能无此 GPU 配额，请尝试切换其他规格: %w", gpu, err)
+			}
+			if apiErr.StatusCode == http.StatusPreconditionFailed {
+				// 412 表示云端在创建实例前直接拒绝（当前无空闲卡或达并发上限），XSRF 令牌仍有效，保留缓存供下次单 POST 冲刺。
+				return nil, err
+			}
+			if apiErr.StatusCode == http.StatusBadGateway ||
+				apiErr.StatusCode == http.StatusServiceUnavailable ||
+				apiErr.StatusCode == http.StatusGatewayTimeout {
+				c.clearAssignToken(notebookHash)
+				if recon := c.reconcileAfterAmbiguousPost(params, gpu, notebookHash); recon != nil {
+					return recon, nil
+				}
+				return nil, err
+			}
+		}
+	}
+
+	// 其他错误（如 429、网络中断或超时）清空缓存，若属网络层不确定错误则尝试快速对账一次以防孤儿实例。
+	c.clearAssignToken(notebookHash)
+	if apiErr == nil {
+		if recon := c.reconcileAfterAmbiguousPost(params, gpu, notebookHash); recon != nil {
+			return recon, nil
+		}
+	}
+	return nil, err
+}
+
+func (c *Client) getAssignState(ctx context.Context, params url.Values, gpu string) (*Assignment, string, error) {
+	getBody, err := c.doRequest(ctx, http.MethodGet, "/tun/m/assign", params, nil, nil)
+	if err != nil {
+		return nil, "", err
+	}
 	var existing Assignment
 	if err := json.Unmarshal(getBody, &existing); err == nil && existing.Endpoint != "" && existing.RuntimeProxyInfo.URL != "" {
 		if existing.Accelerator == "" {
 			existing.Accelerator = normalizeAcceleratorLabel(gpu)
 		}
-		return &existing, nil
+		return &existing, "", nil
 	}
-
 	var xsrf struct {
 		Token string `json:"token"`
 	}
 	if err := json.Unmarshal(getBody, &xsrf); err != nil || xsrf.Token == "" {
-		return nil, fmt.Errorf("无法从 /tun/m/assign 获取分配令牌: %s", string(getBody))
+		return nil, "", fmt.Errorf("无法从 /tun/m/assign 获取分配令牌: %s", string(getBody))
 	}
+	return nil, xsrf.Token, nil
+}
 
-	const maxRetries = 3
-	var lastErr error
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		headers := map[string]string{"X-Goog-Colab-Token": xsrf.Token}
-		postBody, err := c.doRequest(ctx, http.MethodPost, "/tun/m/assign", params, headers, nil)
-		if err == nil {
-			var assigned Assignment
-			if err := json.Unmarshal(postBody, &assigned); err != nil {
-				return nil, fmt.Errorf("解析 assign POST 响应失败: %w", err)
-			}
-			if assigned.Accelerator == "" {
-				assigned.Accelerator = normalizeAcceleratorLabel(gpu)
-			}
-			return &assigned, nil
-		}
-
-		lastErr = err
-		var apiErr *APIError
-		if errors.As(err, &apiErr) {
-			if apiErr.StatusCode == http.StatusPreconditionFailed {
-				return nil, fmt.Errorf("Colab 拒绝分配实例 (HTTP 412)：活跃会话过多或当前 GPU 资源紧张，请先停止多余实例或更换 GPU")
-			}
-			if apiErr.StatusCode == http.StatusBadRequest && gpu != "" && strings.ToUpper(gpu) != "CPU" {
-				return nil, fmt.Errorf("Colab 拒绝了加速器 %q (HTTP 400)：账号可能无此 GPU 配额，请尝试切换其他规格", gpu)
-			}
-			retryable := apiErr.StatusCode == http.StatusBadGateway ||
-				apiErr.StatusCode == http.StatusServiceUnavailable ||
-				apiErr.StatusCode == http.StatusGatewayTimeout
-			if !retryable || attempt >= maxRetries {
-				return nil, err
-			}
-		} else if attempt >= maxRetries {
-			return nil, err
-		}
-
-		wait := time.Duration(5<<attempt) * time.Second
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(wait):
-		}
-
-		reBody, reErr := c.doRequest(ctx, http.MethodGet, "/tun/m/assign", params, nil, nil)
-		if reErr == nil {
-			var recon Assignment
-			if json.Unmarshal(reBody, &recon) == nil && recon.Endpoint != "" && recon.RuntimeProxyInfo.URL != "" {
-				return &recon, nil
-			}
-			_ = json.Unmarshal(reBody, &xsrf)
-		}
+func (c *Client) postAssign(ctx context.Context, params url.Values, xsrfToken, gpu string) (*Assignment, error) {
+	headers := map[string]string{"X-Goog-Colab-Token": xsrfToken}
+	postBody, err := c.doRequest(ctx, http.MethodPost, "/tun/m/assign", params, headers, nil)
+	if err != nil {
+		return nil, err
 	}
-	return nil, lastErr
+	var assigned Assignment
+	if err := json.Unmarshal(postBody, &assigned); err != nil {
+		return nil, fmt.Errorf("解析 assign POST 响应失败: %w", err)
+	}
+	if assigned.Accelerator == "" {
+		assigned.Accelerator = normalizeAcceleratorLabel(gpu)
+	}
+	return &assigned, nil
+}
+
+func (c *Client) reconcileAfterAmbiguousPost(params url.Values, gpu string, nbh uuid.UUID) *Assignment {
+	recCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	existing, freshTok, err := c.getAssignState(recCtx, params, gpu)
+	if err != nil {
+		return nil
+	}
+	if existing != nil {
+		c.clearAssignToken(nbh)
+		return existing
+	}
+	if freshTok != "" {
+		// 顺带缓存对账拿到的新 XSRF 令牌，让 1.5s 后的下一轮重入直接发单次 POST。
+		c.storeAssignToken(nbh, freshTok, 0)
+	}
+	return nil
+}
+
+func (c *Client) takeCachedAssignToken(nbh uuid.UUID) (string, bool) {
+	c.assignMu.Lock()
+	defer c.assignMu.Unlock()
+	if c.cachedAssign.nbh != nbh || c.cachedAssign.token == "" {
+		return "", false
+	}
+	if time.Since(c.cachedAssign.fetchedAt) >= assignTokenMaxAge || c.cachedAssign.uses >= assignTokenMaxUses {
+		c.cachedAssign = cachedAssignToken{}
+		return "", false
+	}
+	c.cachedAssign.uses++
+	return c.cachedAssign.token, true
+}
+
+func (c *Client) storeAssignToken(nbh uuid.UUID, token string, initialUses int) {
+	c.assignMu.Lock()
+	c.cachedAssign = cachedAssignToken{
+		nbh:       nbh,
+		token:     token,
+		fetchedAt: time.Now(),
+		uses:      initialUses,
+	}
+	c.assignMu.Unlock()
+}
+
+func (c *Client) clearAssignToken(nbh uuid.UUID) {
+	c.assignMu.Lock()
+	if c.cachedAssign.nbh == nbh {
+		c.cachedAssign = cachedAssignToken{}
+	}
+	c.assignMu.Unlock()
 }
 
 // Unassign 彻底释放指定 endpoint 的 Colab VM 并停止计费。
@@ -341,9 +445,26 @@ func (c *Client) doRequest(ctx context.Context, method, path string, params url.
 			Method:     method,
 			Endpoint:   path,
 			Body:       string(raw),
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
 		}
 	}
 	return stripXSSI(raw), nil
+}
+
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func stripXSSI(raw []byte) []byte {
