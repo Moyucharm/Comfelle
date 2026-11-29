@@ -170,11 +170,6 @@ const esc = (s) => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','
 app.registerExtension({
     name: "colab.ModelDownloader",
     async setup() {
-        const btn = document.createElement("button");
-        btn.textContent = "Model Downloader";
-        btn.style.cssText = "position:fixed;top:8px;right:240px;z-index:9998;padding:6px 12px;background:#2563eb;color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:13px;";
-        document.body.appendChild(btn);
-
         const modal = document.createElement("div");
         modal.style.cssText = "display:none;position:fixed;top:50px;right:20px;width:440px;background:#1e1e1e;color:#e5e5e5;border:1px solid #444;border-radius:6px;padding:16px;z-index:9999;box-shadow:0 8px 24px rgba(0,0,0,0.6);font-family:sans-serif;font-size:13px;";
         modal.innerHTML = `
@@ -220,13 +215,11 @@ app.registerExtension({
             }
         }
 
-        btn.onclick = async () => {
-            modal.style.display = modal.style.display === "none" ? "block" : "none";
-            if (modal.style.display === "block") {
-                await refreshDirs();
-                await refreshTasks();
-            }
-        };
+        document.addEventListener("comfelle:open-model-downloader", async () => {
+            modal.style.display = "block";
+            await refreshDirs();
+            await refreshTasks();
+        });
         modal.querySelector("#cd-close").onclick = () => { modal.style.display = "none"; };
         modal.querySelector("#cd-submit").onclick = async () => {
             const subdir = modal.querySelector("#cd-subdir").value.trim();

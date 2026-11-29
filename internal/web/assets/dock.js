@@ -22,9 +22,6 @@
         user-select: none;
         -webkit-user-select: none;
       }
-      .fab-wrap.snapping {
-        transition: left 0.2s cubic-bezier(0.22, 1, 0.36, 1), top 0.2s cubic-bezier(0.22, 1, 0.36, 1);
-      }
       .ball {
         width: 46px;
         height: 46px;
@@ -177,6 +174,7 @@
         border: 1px solid #3f3f46;
       }
       .act-panel:hover { background: #27272a; }
+      .act-download { grid-column: 1 / -1; }
       .act-stop {
         background: rgba(239, 68, 68, 0.12);
         color: #fca5a5;
@@ -253,6 +251,7 @@
         </div>
       </div>
       <div class="card-actions">
+        <button class="act-btn act-panel act-download" id="download-btn" type="button">模型下载</button>
         <a class="act-btn act-panel" id="panel-link" href="/panel" target="_blank" rel="noopener noreferrer">跳转面板</a>
         <button class="act-btn act-stop" id="stop-btn" type="button">关闭实例</button>
       </div>
@@ -317,11 +316,10 @@
     };
   }
 
-  function applyPos(x, y, animate) {
+  function applyPos(x, y) {
     const p = clampPos(x, y);
     posX = p.x;
     posY = p.y;
-    fabWrap.classList.toggle("snapping", !!animate);
     fabWrap.style.left = `${posX}px`;
     fabWrap.style.top = `${posY}px`;
     if (isOpen) positionCard();
@@ -330,29 +328,30 @@
   function loadInitialPos() {
     const vp = viewportBox();
     const sz = ballSize();
-    let side = "right";
-    let yRatio = 0.14;
+    let x = vp.ox + vp.w - sz - EDGE_MARGIN;
+    let y = vp.oy + Math.round(vp.h * 0.14);
     try {
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-      if (saved && (saved.side === "left" || saved.side === "right") && typeof saved.yRatio === "number") {
-        side = saved.side;
-        yRatio = Math.min(0.92, Math.max(0.05, saved.yRatio));
+      if (saved) {
+        if (Number.isFinite(saved.xRatio)) {
+          x = vp.ox + vp.w * saved.xRatio;
+        } else if (saved.side === "left") {
+          // 兼容旧版只记录左右侧的位置。
+          x = vp.ox + EDGE_MARGIN;
+        }
+        if (Number.isFinite(saved.yRatio)) y = vp.oy + vp.h * saved.yRatio;
       }
     } catch (_) {}
-    const x = side === "left" ? vp.ox + EDGE_MARGIN : vp.ox + vp.w - sz - EDGE_MARGIN;
-    const y = vp.oy + Math.round(vp.h * yRatio);
-    applyPos(x, y, false);
+    applyPos(x, y);
   }
 
   function savePos() {
     const vp = viewportBox();
-    const sz = ballSize();
-    const side = (posX + sz / 2) < (vp.ox + vp.w / 2) ? "left" : "right";
-    const yRatio = vp.h > 0 ? Math.min(0.95, Math.max(0.02, (posY - vp.oy) / vp.h)) : 0.14;
+    const xRatio = vp.w > 0 ? (posX - vp.ox) / vp.w : 0;
+    const yRatio = vp.h > 0 ? (posY - vp.oy) / vp.h : 0.14;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ side, yRatio }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ xRatio, yRatio }));
     } catch (_) {}
-    return side;
   }
 
   function positionCard() {
@@ -389,7 +388,6 @@
   ballBtn.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     ballBtn.setPointerCapture(e.pointerId);
-    fabWrap.classList.remove("snapping");
     dragState = {
       id: e.pointerId,
       startX: e.clientX,
@@ -410,7 +408,7 @@
       if (isOpen) setOpen(false);
     }
     if (dragState.moved) {
-      applyPos(dragState.originX + dx, dragState.originY + dy, false);
+      applyPos(dragState.originX + dx, dragState.originY + dy);
     }
   });
 
@@ -422,11 +420,7 @@
     try { ballBtn.releasePointerCapture(e.pointerId); } catch (_) {}
 
     if (wasMoved) {
-      const vp = viewportBox();
-      const sz = ballSize();
-      const side = savePos();
-      const snapX = side === "left" ? vp.ox + EDGE_MARGIN : vp.ox + vp.w - sz - EDGE_MARGIN;
-      applyPos(snapX, posY, true);
+      savePos();
     } else {
       setOpen(!isOpen);
     }
@@ -437,6 +431,10 @@
 
   shadow.getElementById("close-card-btn").onclick = () => setOpen(false);
   shadow.getElementById("panel-link").onclick = () => setOpen(false);
+  shadow.getElementById("download-btn").onclick = () => {
+    setOpen(false);
+    document.dispatchEvent(new CustomEvent("comfelle:open-model-downloader"));
+  };
   shadow.getElementById("stop-btn").onclick = () => {
     setOpen(false);
     mask.classList.add("open");
@@ -478,7 +476,7 @@
 
   window.addEventListener("resize", () => loadInitialPos());
   if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", () => applyPos(posX, posY, false));
+    window.visualViewport.addEventListener("resize", () => applyPos(posX, posY));
   }
 
   function fmtUptime(ms) {

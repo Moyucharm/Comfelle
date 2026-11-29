@@ -83,6 +83,35 @@ func (f *fakeColabAPI) PropagateDriveCredentials(ctx context.Context, endpoint s
 	return &colab.DrivePropagationResult{Success: true}, nil
 }
 
+func TestStartTimeoutShowsActionableMessage(t *testing.T) {
+	cfg := config.Default()
+	store, err := OpenStateStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := &fakeColabAPI{
+		assignFn: func(context.Context, uuid.UUID, string, bool) (*colab.Assignment, error) {
+			return nil, context.DeadlineExceeded
+		},
+	}
+	mgr := New(cfg, api, store)
+	mgr.state = StateStarting
+	mgr.runStartFlow(context.Background(), 0, "L4", false)
+
+	snap := mgr.Status(context.Background())
+	if snap.State != StateError {
+		t.Fatalf("expected ERROR after allocation timeout, got %s", snap.State)
+	}
+	for _, want := range []string{"申请 Colab 实例超时", "检查网络", "活跃实例"} {
+		if !strings.Contains(snap.ErrorMessage, want) {
+			t.Fatalf("expected timeout guidance %q in %q", want, snap.ErrorMessage)
+		}
+	}
+	if strings.Contains(snap.ErrorMessage, "context deadline exceeded") {
+		t.Fatalf("raw context error must not be shown: %q", snap.ErrorMessage)
+	}
+}
+
 func TestStartFailureAutoUnassignsVM(t *testing.T) {
 	cfg := config.Default()
 	cfg.Colab.StateFile = filepath.Join(t.TempDir(), "state.json")

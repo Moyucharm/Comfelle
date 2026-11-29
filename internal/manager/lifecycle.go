@@ -266,7 +266,11 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 		assigned, err = m.api.Assign(assignCtx, nbh, gpu, highMem)
 		assignCancel()
 		if err != nil {
-			fail("分配 Colab 实例失败", err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				fail("申请 Colab 实例超时：未能及时收到 Colab 的分配结果。请检查网络，并先确认 Colab 中是否已有活跃实例，再重试。", nil)
+			} else {
+				fail("分配 Colab 实例失败", err)
+			}
 			return
 		}
 		if m.isCurrentOp(opID) && ctx.Err() == nil {
