@@ -42,6 +42,10 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	m.appendLog(fmt.Sprintf("[INIT] 正在检查本系统托管实例 (%s) 是否仍在云端存活...", persisted.Endpoint))
 	assignments, err := m.api.ListAssignments(ctx)
 	if err != nil {
+		if authErr, ok := colab.AsAuthError(err); ok {
+			m.appendLog("[AUTH] 检查云端会话失败: " + authErr.Error())
+			return
+		}
 		m.appendLog("[INIT] 检查云端会话失败（不影响后续手动启动）: " + err.Error())
 		return
 	}
@@ -247,7 +251,8 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 	// 严格隔离：仅当本地记录了本系统托管的 Endpoint 且它仍在云端存活时才复用，绝不劫持账号下其他训练/研究实例。
 	persisted := m.store.Snapshot()
 	if persisted.Endpoint != "" {
-		if list, err := m.api.ListAssignments(ctx); err == nil {
+		list, err := m.api.ListAssignments(ctx)
+		if err == nil {
 			for i := range list {
 				if list[i].Endpoint == persisted.Endpoint {
 					cp := list[i]
@@ -256,6 +261,9 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 					break
 				}
 			}
+		} else if authErr, ok := colab.AsAuthError(err); ok {
+			fail("分配 Colab 实例失败", authErr)
+			return
 		}
 	}
 	if assigned == nil {
@@ -614,6 +622,10 @@ func (m *Manager) grabInstance(ctx context.Context, opID uint64, nbh uuid.UUID, 
 			return nil, context.Canceled
 		}
 
+		if authErr, ok := colab.AsAuthError(err); ok {
+			return nil, authErr
+		}
+
 		var apiErr *colab.APIError
 		hasAPIErr := errors.As(err, &apiErr)
 		if hasAPIErr {
@@ -622,6 +634,9 @@ func (m *Manager) grabInstance(ctx context.Context, opID uint64, nbh uuid.UUID, 
 				return nil, err
 			}
 		}
+
+		oauthTransientStatus := colab.OAuthTransientStatus(err)
+		isRateLimited := (hasAPIErr && apiErr.StatusCode == http.StatusTooManyRequests) || oauthTransientStatus == http.StatusTooManyRequests
 
 		var (
 			wait        time.Duration
@@ -639,17 +654,21 @@ func (m *Manager) grabInstance(ctx context.Context, opID uint64, nbh uuid.UUID, 
 			reasonLabel = fmt.Sprintf("请求超时未收到响应（连续超时 %d/%d）", consecutiveTimeouts, pol.maxTimeouts)
 			modeLabel = "超时快速重试"
 
-		case hasAPIErr && apiErr.StatusCode == http.StatusTooManyRequests:
+		case isRateLimited:
 			consecutiveTimeouts = 0
 			consecutiveFastRejects++
-			if apiErr.RetryAfter > 0 {
+			if hasAPIErr && apiErr.RetryAfter > 0 {
 				base := clampDuration(apiErr.RetryAfter, 3*time.Second, 90*time.Second)
 				wait = base + randDurationBetween(0, 2*time.Second)
 			} else {
 				wait = randDurationBetween(pol.rateLimitMin, pol.rateLimitMax)
 			}
 			extraCruise = min(extraCruise+3*time.Second, 10*time.Second)
-			reasonLabel = "HTTP 429 请求过频"
+			if oauthTransientStatus == http.StatusTooManyRequests {
+				reasonLabel = "OAuth 令牌刷新过频 (HTTP 429)"
+			} else {
+				reasonLabel = "HTTP 429 请求过频"
+			}
 			modeLabel = "限流冷却保护"
 
 		default:
@@ -670,6 +689,8 @@ func (m *Manager) grabInstance(ctx context.Context, opID uint64, nbh uuid.UUID, 
 				} else {
 					reasonLabel = fmt.Sprintf("HTTP %d 网关繁忙", apiErr.StatusCode)
 				}
+			case oauthTransientStatus > 0:
+				reasonLabel = fmt.Sprintf("OAuth 令牌服务繁忙 (HTTP %d)", oauthTransientStatus)
 			default:
 				reasonLabel = "网络波动"
 			}
@@ -698,7 +719,7 @@ func (m *Manager) grabInstance(ctx context.Context, opID uint64, nbh uuid.UUID, 
 				gpu, fmtShortDuration(pol.maxDuration), attempt, reasonLabel)
 		}
 
-		if hasAPIErr && apiErr.StatusCode == http.StatusTooManyRequests {
+		if isRateLimited {
 			m.appendLog(fmt.Sprintf("[GRAB #%d] 触发限流保护：%s（当次 %.1fs / 累计 %s）→ %s，%.1fs 后发起第 %d 次尝试...",
 				attempt, reasonLabel, attemptDur.Seconds(), fmtShortDuration(totalElapsed), modeLabel, wait.Seconds(), attempt+1))
 		} else {

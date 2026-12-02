@@ -2,9 +2,13 @@ package colab
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -485,5 +489,79 @@ func TestAssignReusesCachedXSRFTokenOn412AndReconcilesOn503(t *testing.T) {
 	}
 	if got.Endpoint != "gpu-l4-reconciled" {
 		t.Fatalf("unexpected reconciled endpoint: %q", got.Endpoint)
+	}
+}
+
+func TestOAuthRevokedRefreshTokenSurfacesAuthErrorWithoutReconcile(t *testing.T) {
+	var colabHits, tokenHits int
+	tokenStatus := http.StatusBadRequest
+	tokenBody := `{"error":"invalid_grant","error_description":"Token has been expired or revoked."}`
+
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenHits++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(tokenStatus)
+		_, _ = w.Write([]byte(tokenBody))
+	}))
+	defer tokenSrv.Close()
+
+	colabSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		colabHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer colabSrv.Close()
+
+	tokFile := filepath.Join(t.TempDir(), "token.json")
+	rawTok, _ := json.Marshal(StoredToken{
+		Token:        "expired-access",
+		RefreshToken: "revoked-refresh",
+		TokenURI:     tokenSrv.URL,
+		ClientID:     "test-client",
+		ClientSecret: "test-secret",
+		Expiry:       time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+	})
+	if err := os.WriteFile(tokFile, rawTok, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ts, err := LoadTokenSource(tokFile)
+	if err != nil {
+		t.Fatalf("LoadTokenSource failed: %v", err)
+	}
+	c := NewClient(ts.HTTPClient(5*time.Second), "0")
+	c.SetDomain(colabSrv.URL)
+
+	nbh := uuid.New()
+	c.storeAssignToken(nbh, "cached-xsrf", 1)
+
+	_, err = c.Assign(context.Background(), nbh, "L4", false)
+	if !IsAuthError(err) {
+		t.Fatalf("expected IsAuthError=true for 400 invalid_grant, got err=%v", err)
+	}
+	var authErr *AuthError
+	if !errors.As(err, &authErr) || authErr.Code != "invalid_grant" {
+		t.Fatalf("expected AuthError with Code=invalid_grant, got %#v", err)
+	}
+	if strings.Contains(err.Error(), colabSrv.URL) {
+		t.Fatalf("expected raw request URL wrapper to be stripped, got %q", err.Error())
+	}
+	for _, want := range []string{"Google OAuth 凭据已失效或被吊销", "invalid_grant", "comfelle auth"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q in error message %q", want, err.Error())
+		}
+	}
+	if tokenHits != 1 || colabHits != 0 {
+		t.Fatalf("expected single token refresh attempt without extra reconcile GET, got tokenHits=%d colabHits=%d", tokenHits, colabHits)
+	}
+
+	// 验证 OAuth 令牌端点瞬态 503 不会被误判为凭据吊销
+	tokenStatus = http.StatusServiceUnavailable
+	tokenBody = `{"error":"temporarily_unavailable"}`
+	_, err = c.ListAssignments(context.Background())
+	if IsAuthError(err) {
+		t.Fatalf("transient 503 from token endpoint must not be classified as AuthError: %v", err)
+	}
+	if got := OAuthTransientStatus(err); got != http.StatusServiceUnavailable {
+		t.Fatalf("expected OAuthTransientStatus=503, got %d (err=%v)", got, err)
 	}
 }

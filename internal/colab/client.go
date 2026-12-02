@@ -243,7 +243,7 @@ func (c *Client) Assign(ctx context.Context, notebookHash uuid.UUID, gpu string,
 
 	// 其他错误（如 429、网络中断或超时）清空缓存，若属网络层不确定错误则尝试快速对账一次以防孤儿实例。
 	c.clearAssignToken(notebookHash)
-	if apiErr == nil {
+	if apiErr == nil && !IsAuthError(err) {
 		if recon := c.reconcileAfterAmbiguousPost(params, gpu, notebookHash); recon != nil {
 			return recon, nil
 		}
@@ -431,6 +431,9 @@ func (c *Client) doRequest(ctx context.Context, method, path string, params url.
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if authErr, ok := AsAuthError(err); ok {
+			return nil, authErr
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()

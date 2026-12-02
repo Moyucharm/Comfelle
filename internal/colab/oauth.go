@@ -55,6 +55,128 @@ type PersistentTokenSource struct {
 	current *oauth2.Token
 }
 
+// AuthError 表示 Google OAuth2 凭据已失效、被吊销或未授权，继续重试无效，需重新执行认证。
+type AuthError struct {
+	Code        string
+	Description string
+	StatusCode  int
+	Err         error
+}
+
+func (e *AuthError) Error() string {
+	var detail string
+	switch {
+	case e.Code != "" && e.Description != "":
+		detail = e.Code + ": " + e.Description
+	case e.Code != "":
+		detail = e.Code
+	case e.StatusCode > 0 && e.Description != "":
+		detail = fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Description)
+	case e.StatusCode > 0:
+		detail = fmt.Sprintf("HTTP %d", e.StatusCode)
+	default:
+		detail = e.Description
+	}
+	if detail != "" {
+		return fmt.Sprintf("Google OAuth 凭据已失效或被吊销（%s），请重新运行 comfelle auth 更新凭据并重启服务", detail)
+	}
+	return "Google OAuth 凭据已失效或被吊销，请重新运行 comfelle auth 更新凭据并重启服务"
+}
+
+func (e *AuthError) Unwrap() error {
+	return e.Err
+}
+
+// AsAuthError 判断错误是否属于不可重试的 OAuth2 凭据失效/吊销/未授权错误，并归一化为 *AuthError。
+func AsAuthError(err error) (*AuthError, bool) {
+	if err == nil {
+		return nil, false
+	}
+	var authErr *AuthError
+	if errors.As(err, &authErr) {
+		return authErr, true
+	}
+
+	var retErr *oauth2.RetrieveError
+	if errors.As(err, &retErr) {
+		status := 0
+		if retErr.Response != nil {
+			status = retErr.Response.StatusCode
+		}
+		code := strings.TrimSpace(retErr.ErrorCode)
+		desc := strings.TrimSpace(retErr.ErrorDescription)
+		if code == "" && len(retErr.Body) > 0 {
+			var parsed struct {
+				Error            string `json:"error"`
+				ErrorDescription string `json:"error_description"`
+			}
+			if json.Unmarshal(retErr.Body, &parsed) == nil {
+				code = strings.TrimSpace(parsed.Error)
+				if desc == "" {
+					desc = strings.TrimSpace(parsed.ErrorDescription)
+				}
+			}
+		}
+		if isPermanentOAuthError(status, code) {
+			return &AuthError{
+				Code:        code,
+				Description: desc,
+				StatusCode:  status,
+				Err:         err,
+			}, true
+		}
+		return nil, false
+	}
+
+	if strings.Contains(err.Error(), "token expired and refresh token is not set") {
+		return &AuthError{
+			Description: "token 已过期且缺少 refresh_token",
+			Err:         err,
+		}, true
+	}
+
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
+		return &AuthError{
+			StatusCode:  http.StatusUnauthorized,
+			Description: summarizeErrorBody(apiErr.StatusCode, apiErr.Body),
+			Err:         err,
+		}, true
+	}
+
+	return nil, false
+}
+
+// IsAuthError 判断 err 是否为不可重试的 Google OAuth 凭据错误。
+func IsAuthError(err error) bool {
+	_, ok := AsAuthError(err)
+	return ok
+}
+
+// OAuthTransientStatus 提取 OAuth 刷新阶段非凭据类的瞬态 HTTP 状态码（如 429 或 5xx）；若非此类错误则返回 0。
+func OAuthTransientStatus(err error) int {
+	if err == nil || IsAuthError(err) {
+		return 0
+	}
+	var retErr *oauth2.RetrieveError
+	if errors.As(err, &retErr) && retErr.Response != nil {
+		return retErr.Response.StatusCode
+	}
+	return 0
+}
+
+func isPermanentOAuthError(status int, code string) bool {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "invalid_grant", "invalid_client", "unauthorized_client", "access_denied", "invalid_scope":
+		return true
+	}
+	switch status {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+		return true
+	}
+	return false
+}
+
 // LoadTokenSource 从本地 JSON 文件加载 Google OAuth2 凭据源。
 func LoadTokenSource(path string) (*PersistentTokenSource, error) {
 	data, err := os.ReadFile(path)
@@ -104,8 +226,9 @@ func LoadTokenSource(path string) (*PersistentTokenSource, error) {
 		ClientID:     st.ClientID,
 		ClientSecret: st.ClientSecret,
 		Endpoint: oauth2.Endpoint{
-			AuthURL:  google.Endpoint.AuthURL,
-			TokenURL: st.TokenURI,
+			AuthURL:   google.Endpoint.AuthURL,
+			TokenURL:  st.TokenURI,
+			AuthStyle: google.Endpoint.AuthStyle,
 		},
 		Scopes:      st.Scopes,
 		RedirectURL: remoteRedirectURI,
@@ -127,6 +250,9 @@ func (p *PersistentTokenSource) Token() (*oauth2.Token, error) {
 
 	tok, err := p.base.Token()
 	if err != nil {
+		if authErr, ok := AsAuthError(err); ok {
+			return nil, authErr
+		}
 		return nil, err
 	}
 	if p.current == nil || tok.AccessToken != p.current.AccessToken || !tok.Expiry.Equal(p.current.Expiry) {

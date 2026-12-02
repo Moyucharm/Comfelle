@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"golang.org/x/oauth2"
 
 	"comfelle/internal/colab"
 	"comfelle/internal/config"
@@ -1022,4 +1024,54 @@ func TestGrabInstanceAdaptiveModesDetailedLogsAndUserStop(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("expected immediate STOPPED on user cancel during grab sleep, got %s", mgr.Status(context.Background()).State)
+}
+
+func TestGrabAbortsImmediatelyOnRevokedOAuthTokenWithoutNetworkJitterMislabel(t *testing.T) {
+	cfg := config.Default()
+	store, err := OpenStateStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var assignAttempts int
+	api := &fakeColabAPI{
+		assignFn: func(context.Context, uuid.UUID, string, bool) (*colab.Assignment, error) {
+			assignAttempts++
+			return nil, &url.Error{
+				Op:  "Get",
+				URL: "https://colab.research.google.com/tun/m/assign",
+				Err: &oauth2.RetrieveError{
+					Response:         &http.Response{StatusCode: http.StatusBadRequest},
+					ErrorCode:        "invalid_grant",
+					ErrorDescription: "Token has been expired or revoked.",
+				},
+			}
+		},
+	}
+
+	mgr := New(cfg, api, store)
+	mgr.grab.burstMin = 5 * time.Millisecond
+	mgr.grab.burstMax = 10 * time.Millisecond
+	mgr.state = StateStarting
+	mgr.runStartFlow(context.Background(), 0, "L4", false)
+
+	if assignAttempts != 1 {
+		t.Fatalf("expected grabInstance to abort immediately on attempt 1, got %d attempts", assignAttempts)
+	}
+	snap := mgr.Status(context.Background())
+	if snap.State != StateError {
+		t.Fatalf("expected StateError on revoked OAuth token, got %s", snap.State)
+	}
+	for _, want := range []string{"Google OAuth 凭据已失效或被吊销", "invalid_grant", "comfelle auth"} {
+		if !strings.Contains(snap.ErrorMessage, want) {
+			t.Fatalf("expected %q in ErrorMessage %q", want, snap.ErrorMessage)
+		}
+	}
+
+	logs, _, unsub := mgr.SubscribeLogs()
+	unsub()
+	joined := strings.Join(logs, "\n")
+	if strings.Contains(joined, "网络波动") || strings.Contains(joined, "[GRAB #") {
+		t.Fatalf("revoked OAuth token must NEVER be logged or retried as 网络波动:\n%s", joined)
+	}
 }
