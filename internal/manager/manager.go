@@ -311,7 +311,7 @@ func (m *Manager) Stop(force bool) error {
 	kID := m.kernelID
 	sID := m.sessionID
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	m.opSeq++
 	opID := m.opSeq
 	m.opCancel = cancel
@@ -369,9 +369,9 @@ func (m *Manager) SyncPluginsNow() error {
 	m.mu.RUnlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
-		m.appendLog("[SYNC] 开始手动同步 custom_nodes 到持久化存储...")
+		m.appendLog("[SYNC] 开始手动同步 custom_nodes 与增量依赖快照到持久化存储...")
 		_, err := m.execInRuntime(ctx, colab.BuildSyncPluginsCode(true), colab.ExecuteOptions{
 			IdleTimeout: 90 * time.Second,
 			OnOutput:    m.appendStreamOutput,

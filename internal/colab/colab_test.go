@@ -180,15 +180,21 @@ func TestAPIErrorSummarizesHTMLBody(t *testing.T) {
 	}
 }
 
-func TestBuildRcloneMountCodeEscapesConfigAndRemote(t *testing.T) {
-	code := BuildRcloneMountCode("[gdrive]\ntype = drive\ntoken = {\"access_token\":\"abc\"}\n", "gdrive:Colab/ComfyUI/")
-	for _, want := range []string{"fuse3", `"--vfs-cache-mode", "full"`, `"--vfs-cache-max-size", "15G"`, `"--vfs-read-chunk-streams", "8"`, `"--dir-cache-time", "1h"`, `"--timeout", "60s"`, "need_rclone_apt"} {
+func TestBuildDeployCodeWithRcloneEscapesConfigAndMountFlags(t *testing.T) {
+	code := BuildDeployCodeWithRclone("pw", "", "", "[gdrive]\ntype = drive\ntoken = {\"access_token\":\"abc\"}\n", "gdrive:Colab/ComfyUI/")
+	for _, want := range []string{
+		`os.environ["RCLONE_CONF_TEXT"] = "[gdrive]\ntype = drive\ntoken = {\"access_token\":\"abc\"}\n"`,
+		`os.environ["RCLONE_REMOTE"] = "gdrive:Colab/ComfyUI"`,
+		"fuse3",
+		`'--vfs-cache-mode', 'full'`,
+		`'--vfs-cache-max-size', '15G'`,
+		`'--vfs-read-chunk-streams', '8'`,
+		`'--dir-cache-time', '1h'`,
+		`'--timeout', '60s'`,
+	} {
 		if !strings.Contains(code, want) {
-			t.Fatalf("expected %s in rclone mount script", want)
+			t.Fatalf("expected %s in merged rclone deploy script", want)
 		}
-	}
-	if !strings.Contains(code, `"gdrive:Colab/ComfyUI"`) {
-		t.Fatalf("expected trimmed remote path in rclone mount script, got:\n%s", code)
 	}
 	if strings.Contains(code, "--allow-other") {
 		t.Fatalf("must not pass --allow-other on Colab root container")
@@ -350,13 +356,13 @@ func TestBuildDeployCodeExcludesGitAndThrottlesRcloneMigration(t *testing.T) {
 
 	if py, err := exec.LookPath("python3"); err == nil {
 		for name, src := range map[string]string{
-			"deploy":       code,
-			"rclone_mount": BuildRcloneMountCode("[gdrive]\ntype=drive\n", "gdrive:Colab/ComfyUI"),
-			"sync_force":   BuildSyncPluginsCode(true),
-			"sync_auto":    BuildSyncPluginsCode(false),
-			"rotate_auth":  BuildRotateAuthAndGetURLCode("pw123"),
-			"restart":      RestartComfyCode,
-			"tunnel":       RestartTunnelCode,
+			"deploy":        code,
+			"deploy_rclone": BuildDeployCodeWithRclone("pw123", "", "", "[gdrive]\ntype=drive\n", "gdrive:Colab/ComfyUI"),
+			"sync_force":    BuildSyncPluginsCode(true),
+			"sync_auto":     BuildSyncPluginsCode(false),
+			"rotate_auth":   BuildRotateAuthAndGetURLCode("pw123"),
+			"restart":       RestartComfyCode,
+			"tunnel":        RestartTunnelCode,
 		} {
 			// compile 同时检查语法与作用域，ast.parse 无法发现非法 nonlocal。
 			cmd := exec.Command(py, "-c", "import sys; compile(sys.stdin.read(), '<embedded>', 'exec')")
@@ -563,5 +569,397 @@ func TestOAuthRevokedRefreshTokenSurfacesAuthErrorWithoutReconcile(t *testing.T)
 	}
 	if got := OAuthTransientStatus(err); got != http.StatusServiceUnavailable {
 		t.Fatalf("expected OAuthTransientStatus=503, got %d (err=%v)", got, err)
+	}
+}
+
+func TestRuntimeExecuteReusesKernelAndRecoversOn404(t *testing.T) {
+	var listCalls, createCalls, flakyDialCalls int
+	serveWS := func(w http.ResponseWriter, r *http.Request, replyText string) {
+		upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var execReq jupyterMessage
+		if err := conn.ReadJSON(&execReq); err != nil {
+			return
+		}
+		parent := map[string]any{"msg_id": execReq.Header.MsgID}
+		_ = conn.WriteJSON(map[string]any{
+			"header":        map[string]any{"msg_id": "m1", "msg_type": "stream"},
+			"parent_header": parent,
+			"content":       map[string]any{"name": "stdout", "text": replyText},
+		})
+		_ = conn.WriteJSON(map[string]any{
+			"header":        map[string]any{"msg_id": "m2", "msg_type": "status"},
+			"parent_header": parent,
+			"content":       map[string]any{"execution_state": "idle"},
+		})
+		_ = conn.WriteJSON(map[string]any{
+			"header":        map[string]any{"msg_id": "m3", "msg_type": "execute_reply"},
+			"parent_header": parent,
+			"content":       map[string]any{"status": "ok"},
+		})
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/kernels":
+			listCalls++
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/kernels":
+			createCalls++
+			_, _ = w.Write([]byte(`{"id":"kern-fresh"}`))
+		case r.URL.Path == "/api/kernels/kern-cached/channels":
+			serveWS(w, r, "CACHED_OK\n")
+		case r.URL.Path == "/api/kernels/kern-stale/channels":
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/kernels/kern-flaky-then-404/channels":
+			flakyDialCalls++
+			if flakyDialCalls <= 2 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case r.URL.Path == "/api/kernels/kern-fresh/channels":
+			serveWS(w, r, "RECOVERED_OK\n")
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. 已有 KernelID 时跳过多余 GET /api/kernels，直接 WS 建连执行
+	rtCached := NewRuntimeClient(srv.URL, "tok", "kern-cached", "sess-1")
+	res, err := rtCached.Execute(context.Background(), `print("hi")`, ExecuteOptions{IdleTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Execute with cached kernel failed: %v", err)
+	}
+	if listCalls != 0 || createCalls != 0 || !strings.Contains(res.Stdout, "CACHED_OK") {
+		t.Fatalf("expected 0 kernel HTTP calls and CACHED_OK, got list=%d create=%d stdout=%q", listCalls, createCalls, res.Stdout)
+	}
+
+	// 2. 缓存的 KernelID 已过期（WS 返回 404）时自动刷新并重连新 Kernel
+	rtStale := NewRuntimeClient(srv.URL, "tok", "kern-stale", "sess-2")
+	res2, err := rtStale.Execute(context.Background(), `print("recover")`, ExecuteOptions{IdleTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Execute with stale kernel failed to recover: %v", err)
+	}
+	if rtStale.KernelID != "kern-fresh" || createCalls != 1 || !strings.Contains(res2.Stdout, "RECOVERED_OK") {
+		t.Fatalf("expected recovery to kern-fresh, got kid=%q create=%d stdout=%q", rtStale.KernelID, createCalls, res2.Stdout)
+	}
+
+	// 3. 前两次握手遇 502、末次（attempt=2）返回 404 时，刷新 Kernel 后仍必须重置重试预算完成建连
+	rtLate404 := NewRuntimeClient(srv.URL, "tok", "kern-flaky-then-404", "sess-3")
+	res3, err := rtLate404.Execute(context.Background(), `print("recover-late")`, ExecuteOptions{IdleTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("Execute with 502x2 then 404 failed to recover: %v", err)
+	}
+	if rtLate404.KernelID != "kern-fresh" || createCalls != 2 || !strings.Contains(res3.Stdout, "RECOVERED_OK") {
+		t.Fatalf("expected late-404 recovery to kern-fresh, got kid=%q create=%d stdout=%q", rtLate404.KernelID, createCalls, res3.Stdout)
+	}
+}
+
+func TestBuildDeployCodeWithRcloneAndHelperScriptsSyntax(t *testing.T) {
+	code := BuildDeployCodeWithRclone("pw123", "hf_tok", "civ_tok", "[gdrive]\ntype = drive\n", "gdrive:Colab/ComfyUI/")
+	for _, want := range []string{
+		`os.environ["RCLONE_CONF_TEXT"]`,
+		`os.environ["RCLONE_REMOTE"] = "gdrive:Colab/ComfyUI"`,
+		`rclone_ensure_root_and_lsf`,
+		`CUSTOM_NODES_STAGING`,
+		`VENV_ARCHIVE_NAME = 'venv.tar.gz'`,
+		`VENV_META_NAME = 'venv.meta.json'`,
+		`system_dist_info_mirrors`,
+		`PROTECTED_SYSTEM_PKGS`,
+		`start_venv_sync_async`,
+		`('aria2', 'aria2c')`,
+		`('apache2-utils', 'htpasswd')`,
+		`('nginx', 'nginx')`,
+	} {
+		if !strings.Contains(code, want) {
+			t.Fatalf("expected BuildDeployCodeWithRclone to contain %s", want)
+		}
+	}
+
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	cmd := exec.Command(py, "-c", `
+import ast, sys
+
+src = sys.stdin.read()
+compile(src, '<deploy_with_rclone>', 'exec')
+tree = ast.parse(src)
+
+class DummyFmt(ast.NodeTransformer):
+    def visit_JoinedStr(self, node):
+        parts = []
+        for v in node.values:
+            if isinstance(v, ast.Constant):
+                parts.append(str(v.value))
+            else:
+                parts.append("'/tmp/dummy'")
+        return ast.Constant(value="".join(parts))
+
+for target in ('SYNC_PLUGINS_SCRIPT', 'SYNC_VENV_SCRIPT', 'START_TUNNEL_SCRIPT', 'START_COMFY_SCRIPT'):
+    call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute) and n.func.attr == 'write_text'
+        and isinstance(n.func.value, ast.Name) and n.func.value.id == target)
+    node = call.args[0]
+    if isinstance(node, ast.JoinedStr):
+        body = DummyFmt().visit(node).value
+    else:
+        body = ast.literal_eval(node)
+    compile(body, f'<{target}>', 'exec')
+`)
+	cmd.Stdin = strings.NewReader(code)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("embedded python scripts syntax verification failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestVenvSyncSerializesProcessesCleansMirrorsAndUploadsMeta(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, py, "-B", "-c", `
+import ast, fcntl, json, pathlib, select, subprocess, sys, tarfile, tempfile
+
+tree = ast.parse(sys.stdin.read())
+call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
+    and isinstance(n.func, ast.Attribute) and n.func.attr == 'write_text'
+    and isinstance(n.func.value, ast.Name) and n.func.value.id == 'SYNC_VENV_SCRIPT')
+script = ast.literal_eval(call.args[0])
+with tempfile.TemporaryDirectory() as tmp:
+    root = pathlib.Path(tmp)
+    paths = {
+        '/content/venv': root / 'venv',
+        '/content/ComfyUI': root / 'ComfyUI',
+        '/content/drive/MyDrive/Colab/ComfyUI/venv.tar.gz': root / 'persist/venv.tar.gz',
+        '/content/drive/MyDrive/Colab/ComfyUI/venv.meta.json': root / 'persist/venv.meta.json',
+        '/content/.rclone.conf': root / 'rclone.conf',
+        '/content/.rclone_remote': root / 'rclone_remote',
+        '/tmp/.venv.manifest': root / 'manifest',
+        '/tmp/venv.tar.gz.tmp': root / 'venv.tmp',
+        '/tmp/.venv.sync.lock': root / 'venv.lock',
+    }
+    for old, new in paths.items():
+        script = script.replace(old, str(new))
+    script = script.replace('from pathlib import Path',
+        'from pathlib import Path\nos.path.ismount = lambda _: True')
+    lock_call = 'fcntl.flock(lock_file, fcntl.LOCK_EX)'
+    assert lock_call in script, 'venv sync script must acquire the process lock'
+    script = script.replace(lock_call, 'print("LOCK_READY", flush=True)\n' + lock_call)
+
+    venv = root / 'venv'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'bin' / 'python').write_text('#!/bin/sh\n')
+    sp = venv / 'lib' / 'python3.12' / 'site-packages'
+    real_dist = sp / 'kornia-0.7.0.dist-info'
+    real_dist.mkdir(parents=True)
+    (real_dist / 'METADATA').write_text('Name: kornia\nVersion: 0.7.0\n')
+    mirror_dist = sp / 'torch-2.6.0+cu124.dist-info'
+    mirror_dist.mkdir(parents=True)
+    (mirror_dist / 'METADATA').write_text('Name: torch\nVersion: 2.6.0+cu124\n')
+    (mirror_dist / 'INSTALLER').write_text('comfelle-sys-mirror\n')
+    cache_dir = sp / '__pycache__'
+    cache_dir.mkdir(parents=True)
+    (cache_dir / 'foo.pyc').write_bytes(b'pyc')
+    meta = {'python': '3.12', 'base_executable': '/usr/bin/python3.12', 'torch': '2.6.0+cu124', 'deps_digest': 'abc123'}
+    (venv / '.comfelle_venv_meta.json').write_text(json.dumps(meta))
+
+    children = []
+    try:
+        with open(root / 'venv.lock', 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            proc = subprocess.Popen([sys.executable, '-B', '-c', script],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            children.append(proc)
+            assert proc.stdout.readline().strip() == 'LOCK_READY'
+            assert not select.select([proc.stdout], [], [], 0.15)[0], 'venv sync ran while lock held'
+            assert proc.poll() is None
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        out, err = proc.communicate(timeout=10)
+        assert proc.returncode == 0, (out, err)
+        assert '[VENV-SYNC] ok' in out, out
+        assert not mirror_dist.exists(), 'stale system mirror must be cleaned before tar'
+        with tarfile.open(root / 'persist/venv.tar.gz') as archive:
+            names = archive.getnames()
+            assert any('kornia-0.7.0.dist-info' in n for n in names), names
+            assert not any('torch-2.6.0+cu124.dist-info' in n for n in names), names
+            assert not any('__pycache__' in n or n.endswith('.pyc') for n in names), names
+        uploaded_meta = json.loads((root / 'persist/venv.meta.json').read_text())
+        assert uploaded_meta['deps_digest'] == 'abc123'
+
+        # 第二次无变更运行必须 O(1) 跳过打包上传
+        res2 = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True, check=True)
+        assert '未变更，跳过打包上传' in res2.stdout, res2.stdout
+
+        # 仅克隆新节点但尚未在 venv 中装包时，不得误更新 deps_digest
+        comfy = root / 'ComfyUI'
+        (comfy / 'custom_nodes' / 'node_runtime').mkdir(parents=True)
+        (comfy / 'requirements.txt').write_text('aiohttp\n')
+        (comfy / 'custom_nodes' / 'node_runtime' / 'requirements.txt').write_text('insightface\n')
+        res3 = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True, check=True)
+        assert '未变更，跳过打包上传' in res3.stdout, res3.stdout
+        assert json.loads((root / 'persist/venv.meta.json').read_text())['deps_digest'] == 'abc123'
+
+        # 运行期实际向 venv 安装新包后，同步必须自动刷新 deps_digest 并写入归档与远端 meta
+        new_dist = sp / 'insightface-0.7.3.dist-info'
+        new_dist.mkdir(parents=True)
+        (new_dist / 'METADATA').write_text('Name: insightface\nVersion: 0.7.3\n')
+        res4 = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True, text=True, check=True)
+        assert '[VENV-SYNC] ok' in res4.stdout, res4.stdout
+        refreshed_meta = json.loads((root / 'persist/venv.meta.json').read_text())
+        assert refreshed_meta['deps_digest'] != 'abc123', refreshed_meta
+        with tarfile.open(root / 'persist/venv.tar.gz') as archive:
+            archived_meta = json.loads(archive.extractfile('./.comfelle_venv_meta.json').read().decode('utf-8'))
+            assert archived_meta['deps_digest'] == refreshed_meta['deps_digest']
+        assert not (root / 'venv.tmp').exists(), 'temp archive must always be cleaned up'
+    finally:
+        for p in children:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+`)
+	cmd.Stdin = strings.NewReader(deployScript)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("venv sync test failed: %v\n%s", err, out)
+	}
+}
+
+func TestDeployVenvMirrorIsolationAndDigest(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, py, "-B", "-c", `
+import importlib.util, pathlib, tempfile
+
+spec = importlib.util.spec_from_file_location("deploy_mod", "deploy.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    sys_site = root / "sys_site"
+    venv_site = root / "venv_site"
+    sys_site.mkdir()
+    venv_site.mkdir()
+
+    # 系统包 1：合法 PEP440（含 +cu124）应被临时镜像
+    d_torch = sys_site / "torch-2.6.0+cu124.dist-info"
+    d_torch.mkdir()
+    (d_torch / "METADATA").write_text("Metadata-Version: 2.1\nName: torch\nVersion: 2.6.0+cu124\n")
+    # 系统包 2：已在 venv 中升级，镜像不得覆盖/遮蔽 venv 版本
+    d_sys_tf = sys_site / "transformers-4.48.0.dist-info"
+    d_sys_tf.mkdir()
+    (d_sys_tf / "METADATA").write_text("Metadata-Version: 2.1\nName: transformers\nVersion: 4.48.0\n")
+    d_venv_tf = venv_site / "transformers-4.51.0.dist-info"
+    d_venv_tf.mkdir()
+    (d_venv_tf / "METADATA").write_text("Metadata-Version: 2.1\nName: transformers\nVersion: 4.51.0\n")
+    # 系统包 3：非 PEP440 版本（如 Debian apt 包）应自动跳过
+    d_bad = sys_site / "python_apt-2.4.0ubuntu4.dist-info"
+    d_bad.mkdir()
+    (d_bad / "METADATA").write_text("Metadata-Version: 2.1\nName: python-apt\nVersion: 2.4.0ubuntu4\n")
+
+    orig_getsite = mod.site.getsitepackages
+    mod.site.getsitepackages = lambda: [str(sys_site)]
+    try:
+        with mod.system_dist_info_mirrors(venv_site):
+            assert (venv_site / "torch-2.6.0+cu124.dist-info" / "METADATA").is_file()
+            assert not (venv_site / "transformers-4.48.0.dist-info").exists()
+            assert not (venv_site / "python_apt-2.4.0ubuntu4.dist-info").exists()
+            assert (venv_site / "transformers-4.51.0.dist-info").is_dir()
+        # 退出上下文后系统镜像必须 100% 清理，真实 venv 包完好无损
+        assert not (venv_site / "torch-2.6.0+cu124.dist-info").exists()
+        assert (venv_site / "transformers-4.51.0.dist-info").is_dir()
+    finally:
+        mod.site.getsitepackages = orig_getsite
+
+    # 校验 runtime_compatible 与 deps_digest
+    rt1 = {"python": "3.12", "base_executable": "/usr/bin/python3.12", "torch": "2.6.0+cu124"}
+    rt2 = {"python": "3.12", "base_executable": "/usr/bin/python3.12", "torch": "2.7.0+cu126"}
+    assert mod.runtime_compatible(dict(rt1), rt1)
+    assert not mod.runtime_compatible(dict(rt1), rt2)
+
+    comfy = root / "ComfyUI"
+    (comfy / "custom_nodes" / "node_a").mkdir(parents=True)
+    (comfy / "custom_nodes" / "colab_model_downloader").mkdir(parents=True)
+    (comfy / "requirements.txt").write_text("aiohttp\n")
+    (comfy / "custom_nodes" / "node_a" / "requirements.txt").write_text("kornia\n")
+    h1 = mod.calc_deps_digest(comfy, rt1)
+    # colab_model_downloader 变动不应影响 deps_digest
+    (comfy / "custom_nodes" / "colab_model_downloader" / "install.py").write_text("x=1\n")
+    assert mod.calc_deps_digest(comfy, rt1) == h1
+    # 真实插件 install.py 变动必须改变 deps_digest
+    (comfy / "custom_nodes" / "node_a" / "install.py").write_text("print(1)\n")
+    assert mod.calc_deps_digest(comfy, rt1) != h1
+
+    # 校验 ensure_cloudflared_binary 失败清理临时文件、拒绝空文件及原子替换
+    cf_bin = root / "bin" / "cloudflared"
+    cf_bin.parent.mkdir(parents=True)
+    cf_bin.write_bytes(b"")  # 0 字节残损文件不得被误判为就绪
+    mod.CLOUDFLARED_BIN = str(cf_bin)
+
+    calls = []
+    def fake_run_hb(label, argv, **kw):
+        calls.append(argv)
+        out_idx = argv.index("-o") + 1
+        tmp_out = pathlib.Path(argv[out_idx])
+        if len(calls) == 1:
+            tmp_out.write_bytes(b"partial")
+            raise RuntimeError("network reset")
+        tmp_out.write_bytes(b"#!/bin/sh\necho ok\n")
+
+    orig_hb = mod.run_with_heartbeat
+    mod.run_with_heartbeat = fake_run_hb
+    try:
+        try:
+            mod.ensure_cloudflared_binary()
+            assert False, "expected first download failure"
+        except RuntimeError:
+            pass
+        assert list(cf_bin.parent.glob("cloudflared.tmp.*")) == [], "failed tmp download must be cleaned"
+        assert cf_bin.stat().st_size == 0
+        # 补偿重试时应重新原子下载并赋予可执行权限
+        mod.ensure_cloudflared_binary()
+        assert cf_bin.read_bytes().startswith(b"#!/bin/sh")
+        assert list(cf_bin.parent.glob("cloudflared.tmp.*")) == []
+        # 已就绪后再次调用不得重复下载
+        mod.ensure_cloudflared_binary()
+        assert len(calls) == 2, len(calls)
+    finally:
+        mod.run_with_heartbeat = orig_hb
+
+    # 校验原生 Drive 旧目录迁移在缺失 rsync 时必须先调用 wait_for_rsync
+    mod.LOCAL_COMFY_PATH = root / "ComfyLocal"
+    mod.PERSIST_NODES_DIR = root / "PersistNodes"
+    (mod.PERSIST_NODES_DIR / "legacy_node").mkdir(parents=True)
+    mod.RCLONE_CONF = root / "absent_rclone.conf"
+    mod.SYNC_PLUGINS_SCRIPT = root / "noop_sync.py"
+    mod.SYNC_PLUGINS_SCRIPT.write_text("import sys; sys.exit(0)\n")
+    waited = []
+    orig_which = mod.shutil.which
+    mod.shutil.which = lambda name: None if name == "rsync" and not waited else "/usr/bin/true"
+    mod.run_with_heartbeat = lambda label, argv, **kw: None
+    try:
+        mod.finalize_custom_nodes(False, wait_for_rsync=lambda: waited.append(True))
+        assert waited == [True], "finalize_custom_nodes must wait for apt rsync before invoking rsync"
+    finally:
+        mod.shutil.which = orig_which
+        mod.run_with_heartbeat = orig_hb
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("deploy venv mirror/digest test failed: %v\n%s", err, out)
 	}
 }

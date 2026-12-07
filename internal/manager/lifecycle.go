@@ -343,36 +343,53 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 		st.Accelerator = normalizeAccel(assigned.Accelerator)
 	})
 
-	// 第 2 步：检查并挂载持久化存储（优先 rclone 免弹窗挂载，否则回落到 Colab 原生 Drive 挂载）
-	m.setProgress(24, "检查并挂载持久化存储", "检查当前挂载状态")
-	m.appendLog("[2/4] 检查持久化存储挂载状态...")
-	chk, err := rt.Execute(ctx, colab.CheckDriveMountCode, colab.ExecuteOptions{IdleTimeout: 30 * time.Second})
-	if err != nil {
-		fail("检查存储挂载失败", err)
-		return
-	}
-	if strings.TrimSpace(chk.Stdout) == "DRIVE_IS_MOUNTED" {
-		m.appendLog("[2/4] 持久化存储已处于挂载状态，无需重复挂载。")
-	} else if rcloneCfgPath := strings.TrimSpace(m.cfg.Colab.RcloneConfig); rcloneCfgPath != "" {
-		if err := m.mountRclone(ctx, rt, rcloneCfgPath, m.cfg.Colab.RcloneRemote); err != nil {
+	// 第 2~3 步：挂载持久化存储并部署 ComfyUI。
+	// rclone 模式下直接合并为单次远端执行（跳过前置 CheckDriveMountCode 与重复 apt-get，在远端按 DAG 并发挂载/拉包/拉起隧道）；
+	// 未配置 rclone 时仍保留原有的交互式 Google Drive 挂载流程。
+	var (
+		rcloneConfText string
+		rcloneRemote   string
+	)
+	if rcloneCfgPath := strings.TrimSpace(m.cfg.Colab.RcloneConfig); rcloneCfgPath != "" {
+		confText, remote, err := loadRcloneConfig(rcloneCfgPath, m.cfg.Colab.RcloneRemote)
+		if err != nil {
 			fail("rclone 挂载持久化存储失败", err)
 			return
 		}
-		m.appendLog("[2/4] rclone 持久化存储挂载完成！")
+		rcloneConfText = confText
+		rcloneRemote = remote
+		m.appendLog(fmt.Sprintf("[2/4] rclone 模式已就绪（%s），将与部署流程合并为单次并发执行。", remote))
 	} else {
-		if err := m.mountDriveWithHook(ctx, rt, assigned.Endpoint); err != nil {
-			fail("挂载 Google Drive 失败", err)
+		m.setProgress(24, "检查并挂载持久化存储", "检查当前挂载状态")
+		m.appendLog("[2/4] 检查持久化存储挂载状态...")
+		chk, err := rt.Execute(ctx, colab.CheckDriveMountCode, colab.ExecuteOptions{IdleTimeout: 30 * time.Second})
+		if err != nil {
+			fail("检查存储挂载失败", err)
 			return
 		}
-		m.appendLog("[2/4] Google Drive 挂载完成！")
+		if strings.TrimSpace(chk.Stdout) == "DRIVE_IS_MOUNTED" {
+			m.appendLog("[2/4] 持久化存储已处于挂载状态，无需重复挂载。")
+		} else {
+			if err := m.mountDriveWithHook(ctx, rt, assigned.Endpoint); err != nil {
+				fail("挂载 Google Drive 失败", err)
+				return
+			}
+			m.appendLog("[2/4] Google Drive 挂载完成！")
+		}
 	}
 
-	// 第 3 步：部署或恢复 ComfyUI，并动态生成本次会话专属的随机 Basic Auth 密码
+	// 动态生成本次会话专属的随机 Basic Auth 密码，并执行远端部署
 	m.mu.Lock()
 	m.state = StateDeploying
 	m.driveAuthURL = ""
 	m.mu.Unlock()
-	m.setProgress(34, "部署 ComfyUI 与加密隧道", "正在准备远端脚本")
+	if rcloneConfText != "" {
+		m.setProgress(28, "并发挂载存储与部署 ComfyUI", rcloneRemote)
+		m.appendLog("[3/4] 正在单次并发执行 rclone 挂载、快照恢复、依赖复用与加密隧道预热...")
+	} else {
+		m.setProgress(34, "部署 ComfyUI 与加密隧道", "正在准备远端脚本")
+		m.appendLog("[3/4] 正在并发部署 ComfyUI、配置鉴权并拉起加密隧道...")
+	}
 
 	pw, err := auth.RandomHex(24)
 	if err != nil {
@@ -380,8 +397,7 @@ func (m *Manager) runStartFlow(ctx context.Context, opID uint64, gpu string, hig
 		return
 	}
 
-	m.appendLog("[3/4] 正在部署 ComfyUI、配置鉴权并拉起加密隧道...")
-	deployCode := colab.BuildDeployCode(pw, m.cfg.Colab.HFToken, m.cfg.Colab.CivitaiToken)
+	deployCode := colab.BuildDeployCodeWithRclone(pw, m.cfg.Colab.HFToken, m.cfg.Colab.CivitaiToken, rcloneConfText, rcloneRemote)
 	depRes, err := rt.Execute(ctx, deployCode, colab.ExecuteOptions{
 		IdleTimeout: 15 * time.Minute,
 		OnOutput:    m.appendStreamOutput,
@@ -766,26 +782,20 @@ func fmtShortDuration(d time.Duration) string {
 	return fmt.Sprintf("%dm%02ds", m, s)
 }
 
-func (m *Manager) mountRclone(ctx context.Context, rt *colab.RuntimeClient, cfgPath, remote string) error {
+func loadRcloneConfig(cfgPath, remote string) (string, string, error) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil {
-		return fmt.Errorf("读取 rclone 配置文件 %q 失败: %w", cfgPath, err)
+		return "", "", fmt.Errorf("读取 rclone 配置文件 %q 失败: %w", cfgPath, err)
 	}
 	confText := strings.TrimSpace(string(raw))
 	if confText == "" {
-		return fmt.Errorf("rclone 配置文件 %q 为空", cfgPath)
+		return "", "", fmt.Errorf("rclone 配置文件 %q 为空", cfgPath)
 	}
-	remote = strings.TrimSpace(remote)
+	remote = strings.TrimRight(strings.TrimSpace(remote), "/")
 	if remote == "" {
 		remote = "gdrive:Colab/ComfyUI"
 	}
-	m.setProgress(28, "通过 rclone 挂载持久化存储", remote)
-	m.appendLog(fmt.Sprintf("[2/4] 使用 rclone 挂载远端存储 %s（免弹窗零重复授权）...", remote))
-	_, err = rt.Execute(ctx, colab.BuildRcloneMountCode(confText+"\n", remote), colab.ExecuteOptions{
-		IdleTimeout: 4 * time.Minute,
-		OnOutput:    m.appendStreamOutput,
-	})
-	return err
+	return confText + "\n", remote, nil
 }
 
 func (m *Manager) mountDriveWithHook(ctx context.Context, rt *colab.RuntimeClient, endpoint string) error {
@@ -880,31 +890,40 @@ func (m *Manager) runStopFlow(ctx context.Context, cancel context.CancelFunc, op
 	}
 
 	if !force && pURL != "" && pTok != "" {
-		m.setProgress(45, "停机前同步插件归档", "正在打包并上传 custom_nodes")
-		m.appendLog("[STOP] 停机前正在同步 custom_nodes 插件到持久化存储...")
-		syncCtx, syncCancel := context.WithTimeout(ctx, 90*time.Second)
+		m.setProgress(45, "停机前同步插件归档", "正在打包并上传 custom_nodes 与增量依赖快照")
+		m.appendLog("[STOP] 停机前正在同步 custom_nodes 与增量依赖快照到持久化存储...")
+		syncCtx, syncCancel := context.WithTimeout(ctx, 2*time.Minute)
 		rt := colab.NewRuntimeClient(pURL, pTok, kID, sID)
 		if _, err := rt.Execute(syncCtx, colab.BuildSyncPluginsCode(false), colab.ExecuteOptions{
-			IdleTimeout: 80 * time.Second,
+			IdleTimeout: 60 * time.Second,
 			OnOutput:    m.appendStreamOutput,
 		}); err != nil {
-			if !m.isCurrentOp(opID) || ctx.Err() != nil {
+			if !m.isCurrentOp(opID) {
 				syncCancel()
 				return
 			}
 			m.appendLog("[STOP] 插件同步警告（将继续关机以防扣费）: " + err.Error())
 		}
-		_ = rt.ShutdownKernel(syncCtx)
 		syncCancel()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = rt.ShutdownKernel(shutCtx)
+		shutCancel()
 	}
 
-	if !m.isCurrentOp(opID) || ctx.Err() != nil {
+	if !m.isCurrentOp(opID) {
 		return
+	}
+
+	unassignCtx := ctx
+	if unassignCtx.Err() != nil {
+		var uCancel context.CancelFunc
+		unassignCtx, uCancel = context.WithTimeout(context.Background(), 30*time.Second)
+		defer uCancel()
 	}
 
 	m.setProgress(82, "释放 Colab 实例停止计费", endpoint)
 	m.appendLog(fmt.Sprintf("[STOP] 正在释放 Colab 实例 %s 以停止计费...", endpoint))
-	alreadyGone, err := m.unassignVerified(ctx, endpoint)
+	alreadyGone, err := m.unassignVerified(unassignCtx, endpoint)
 	if !m.isCurrentOp(opID) {
 		return
 	}

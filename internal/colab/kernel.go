@@ -156,13 +156,12 @@ func (r *RuntimeClient) ShutdownKernel(ctx context.Context) error {
 
 // Execute 在远端 Jupyter Kernel 中执行 Python 代码，实时回调输出并可拦截 Drive 授权请求。
 func (r *RuntimeClient) Execute(ctx context.Context, code string, opts ExecuteOptions) (*ExecuteResult, error) {
-	if _, err := r.EnsureKernel(ctx); err != nil {
-		return nil, err
-	}
-
-	wsURL, err := r.channelsWSURL()
-	if err != nil {
-		return nil, err
+	refreshedKernel := false
+	if r.KernelID == "" {
+		if _, err := r.EnsureKernel(ctx); err != nil {
+			return nil, err
+		}
+		refreshedKernel = true
 	}
 
 	headers := http.Header{
@@ -178,6 +177,10 @@ func (r *RuntimeClient) Execute(ctx context.Context, code string, opts ExecuteOp
 	var conn *websocket.Conn
 	var dialErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		wsURL, err := r.channelsWSURL()
+		if err != nil {
+			return nil, err
+		}
 		var resp *http.Response
 		conn, resp, dialErr = dialer.DialContext(ctx, wsURL, headers)
 		if dialErr == nil {
@@ -187,6 +190,16 @@ func (r *RuntimeClient) Execute(ctx context.Context, code string, opts ExecuteOp
 		if resp != nil {
 			status = resp.StatusCode
 			_ = resp.Body.Close()
+		}
+		// 复用的 KernelID 若已过期/重启（WS 返回 404/410），自动刷新一次 Kernel 并重置重试预算立即重连。
+		if !refreshedKernel && (status == http.StatusNotFound || status == http.StatusGone) {
+			refreshedKernel = true
+			r.KernelID = ""
+			if _, ensureErr := r.EnsureKernel(ctx); ensureErr != nil {
+				return nil, ensureErr
+			}
+			attempt = -1
+			continue
 		}
 		dialErr = fmt.Errorf("连接 Jupyter Kernel WebSocket 失败 (HTTP %d): %w", status, dialErr)
 		if status >= 400 && status < 500 {

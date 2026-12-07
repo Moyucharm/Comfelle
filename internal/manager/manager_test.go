@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1073,5 +1074,191 @@ func TestGrabAbortsImmediatelyOnRevokedOAuthTokenWithoutNetworkJitterMislabel(t 
 	joined := strings.Join(logs, "\n")
 	if strings.Contains(joined, "网络波动") || strings.Contains(joined, "[GRAB #") {
 		t.Fatalf("revoked OAuth token must NEVER be logged or retried as 网络波动:\n%s", joined)
+	}
+}
+
+func TestRcloneModeMergesMountAndDeployIntoSingleExecution(t *testing.T) {
+	tmpDir := t.TempDir()
+	rclonePath := filepath.Join(tmpDir, "rclone.conf")
+	const secretToken = "SUPER_SECRET_RCLONE_REFRESH_TOKEN"
+	if err := os.WriteFile(rclonePath, []byte("[gdrive]\ntype = drive\ntoken = "+secretToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Default()
+	cfg.Colab.StateFile = filepath.Join(tmpDir, "state.json")
+	cfg.Colab.KeepaliveIntervalSec = 3600
+	cfg.Colab.RcloneConfig = rclonePath
+	cfg.Colab.RcloneRemote = "gdrive:Colab/ComfyUI/"
+	store, err := OpenStateStore(cfg.Colab.StateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu             sync.Mutex
+		execCodes      []string
+		kernelGetCalls int
+	)
+	rtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/kernels":
+			mu.Lock()
+			kernelGetCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`[{"id":"kern-single"}]`))
+		case r.URL.Path == "/api/kernels/kern-single/channels":
+			upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			var req struct {
+				Header  map[string]any `json:"header"`
+				Content map[string]any `json:"content"`
+			}
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			code, _ := req.Content["code"].(string)
+			mu.Lock()
+			execCodes = append(execCodes, code)
+			mu.Unlock()
+			parent := map[string]any{"msg_id": req.Header["msg_id"]}
+			_ = conn.WriteJSON(map[string]any{
+				"header":        map[string]any{"msg_id": "s1", "msg_type": "stream"},
+				"parent_header": parent,
+				"content":       map[string]any{"name": "stdout", "text": "[STAGE 46] 并发拉取 ComfyUI、插件与增量依赖快照\n[READY_URL] https://fast-single-exec.trycloudflare.com\n"},
+			})
+			_ = conn.WriteJSON(map[string]any{
+				"header":        map[string]any{"msg_id": "s2", "msg_type": "status"},
+				"parent_header": parent,
+				"content":       map[string]any{"execution_state": "idle"},
+			})
+			_ = conn.WriteJSON(map[string]any{
+				"header":        map[string]any{"msg_id": "s3", "msg_type": "execute_reply"},
+				"parent_header": parent,
+				"content":       map[string]any{"status": "ok"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer rtSrv.Close()
+
+	api := &fakeColabAPI{
+		assignFn: func(context.Context, uuid.UUID, string, bool) (*colab.Assignment, error) {
+			return &colab.Assignment{
+				Accelerator: "L4",
+				Endpoint:    "gpu-l4-rclone-fast",
+				RuntimeProxyInfo: colab.RuntimeProxyInfo{
+					URL:                   rtSrv.URL,
+					Token:                 "proxy-tok",
+					TokenExpiresInSeconds: 3600,
+				},
+			}, nil
+		},
+	}
+
+	mgr := New(cfg, api, store)
+	defer mgr.Shutdown()
+	mgr.probe = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("ok")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	if err := mgr.Start("L4", false); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := mgr.Status(context.Background())
+		if snap.State == StateRunning {
+			break
+		}
+		if snap.State == StateError {
+			t.Fatalf("unexpected startup error: %s", snap.ErrorMessage)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if snap := mgr.Status(context.Background()); snap.State != StateRunning {
+		t.Fatalf("expected RUNNING, got %s", snap.State)
+	}
+
+	mu.Lock()
+	codes := append([]string(nil), execCodes...)
+	gets := kernelGetCalls
+	mu.Unlock()
+
+	if len(codes) != 1 {
+		t.Fatalf("expected rclone startup to merge into exactly 1 rt.Execute call, got %d", len(codes))
+	}
+	if !strings.Contains(codes[0], `os.environ["RCLONE_CONF_TEXT"]`) || !strings.Contains(codes[0], `gdrive:Colab/ComfyUI`) || !strings.Contains(codes[0], `VENV_ARCHIVE_NAME`) {
+		t.Fatalf("merged execute code missing expected rclone/deploy markers")
+	}
+	if gets != 1 {
+		t.Fatalf("expected single GET /api/kernels (reused across EnsureKernel + Execute), got %d", gets)
+	}
+
+	logs, _, unsub := mgr.SubscribeLogs()
+	unsub()
+	joined := strings.Join(logs, "\n")
+	if strings.Contains(joined, secretToken) || strings.Contains(joined, "fast-single-exec") {
+		t.Fatalf("sensitive rclone token or tunnel URL leaked into logs:\n%s", joined)
+	}
+}
+
+func TestStopStillUnassignsVMWhenOpContextAlreadyExpiredAfterSync(t *testing.T) {
+	cfg := config.Default()
+	store, err := OpenStateStore(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unassigned := make(chan string, 1)
+	api := &fakeColabAPI{
+		unassignFn: func(ctx context.Context, endpoint string) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			unassigned <- endpoint
+			return nil
+		},
+	}
+
+	mgr := New(cfg, api, store)
+	_ = store.Update(func(st *PersistedState) {
+		st.Endpoint = "gpu-stop-timeout-safe"
+	})
+
+	// 模拟关机总 ctx 已因停机前慢速同步耗尽超时，但当前关机操作 opID 未被新操作取代：仍须用兜底上下文完成 Unassign 防止孤儿扣费
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	mgr.mu.Lock()
+	mgr.opSeq = 7
+	mgr.state = StateStopping
+	mgr.endpoint = "gpu-stop-timeout-safe"
+	mgr.mu.Unlock()
+
+	mgr.runStopFlow(expiredCtx, func() {}, 7, false, "gpu-stop-timeout-safe", "http://127.0.0.1:1", "proxy-tok", "kern-1", "sess-1")
+
+	select {
+	case ep := <-unassigned:
+		if ep != "gpu-stop-timeout-safe" {
+			t.Fatalf("unexpected unassigned endpoint: %s", ep)
+		}
+	default:
+		t.Fatalf("expected Unassign to execute with fallback context even when stop ctx expired")
+	}
+
+	snap := mgr.Status(context.Background())
+	if snap.State != StateStopped || snap.HasActiveVM {
+		t.Fatalf("expected STOPPED with no active VM, got state=%s active=%v", snap.State, snap.HasActiveVM)
 	}
 }
